@@ -9,6 +9,8 @@
     };
     const audienceLabels = { all: 'Все пользователи', class: 'Класс', parallel: 'Параллель', department: 'Кафедра', specific_users: 'Выбранные пользователи', multiple_classes: 'Несколько классов' };
     const levelLabels = { school: 'Школьный', city: 'Городской', regional: 'Региональный', national: 'Всероссийский', international: 'Международный' };
+    const workspaceUserId = () => Number(window.workspaceBootstrap?.user?.id ?? document.querySelector('meta[name="user-id"]')?.content);
+    const workspaceRole = () => Number(window.workspaceBootstrap?.user?.type ?? document.querySelector('meta[name="user-role"]')?.content);
 
     function escapeHtml(value) {
         return String(value ?? '').replace(/[&<>'"]/g, (symbol) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[symbol]));
@@ -55,7 +57,7 @@
     };
 
     function registrationMarkup(eventId) {
-        const role = Number(window.currentUserRole || 0);
+        const role = workspaceRole();
         if (![1, 6].includes(role)) return '';
         if (role === 6) {
             const children = window.workspaceBootstrap?.children || [];
@@ -68,7 +70,7 @@
     function renderRegistrationAction(event) {
         const container = document.getElementById('registrationAction');
         if (!container) return;
-        const role = Number(window.currentUserRole || 0);
+        const role = workspaceRole();
         const selectedChild = document.getElementById('registrationChild');
         const update = async () => {
             const childId = role === 6 ? Number(selectedChild?.value || 0) : 0;
@@ -135,13 +137,13 @@
             const title = document.getElementById('eventModalLabel');
             if (!body || !footer || !title) return;
             const status = STATUS[event.status] || STATUS.DRAFT;
-            const userId = Number(window.currentUserId || 0);
-            const role = Number(window.currentUserRole || 0);
+            const userId = workspaceUserId();
+            const role = workspaceRole();
             const familyView = Boolean(window.workspaceBootstrap?.selected_child);
             const isOwner = !familyView && Number(event.created_by) === userId;
             const isAdmin = !familyView && role === 5;
             const registrationEnabled = (!familyView || role === 6) && [1, true].includes(event.is_registration_enabled);
-            title.textContent = String(event.title || 'Мероприятие').slice(0, 90);
+            title.textContent = event.title || 'Мероприятие';
             body.innerHTML = `
                 <div class="app-detail-layout">
                     <section>
@@ -178,37 +180,68 @@
         window.currentUserId = document.querySelector('meta[name="user-id"]')?.content || 0;
         window.currentUserRole = document.querySelector('meta[name="user-role"]')?.content || 0;
         const compactCalendar = window.matchMedia('(max-width: 820px)');
+        const compactToolbar = { left: 'title', center: 'prev,next today', right: 'listWeek,dayGridMonth' };
+        const wideToolbar = { left: 'prev,next today', center: 'title', right: 'dayGridMonth,timeGridWeek,listWeek' };
+        let isCompact = compactCalendar.matches;
         const calendar = new FullCalendar.Calendar(calendarElement, {
-            initialView: compactCalendar.matches ? 'listWeek' : 'dayGridMonth', locale: 'ru', height: 'auto',
-            headerToolbar: { left: 'prev,next today', center: 'title', right: 'dayGridMonth,timeGridWeek,listWeek' },
+            initialView: isCompact ? 'listWeek' : 'dayGridMonth',
+            locale: { code: 'ru', week: { dow: 1, doy: 4 }, allDayText: 'Весь день', moreLinkText: 'ещё', noEventsText: 'На эти даты нет мероприятий' },
+            height: 'auto',
+            headerToolbar: isCompact ? compactToolbar : wideToolbar,
+            dayMaxEvents: isCompact ? 2 : false,
             buttonText: { prev: 'Назад', next: 'Вперёд', today: 'Сегодня', month: 'Месяц', week: 'Неделя', list: 'Список' },
-            events(fetchInfo, successCallback, failureCallback) {
+            eventTimeFormat: { hour: '2-digit', minute: '2-digit', hour12: false },
+            async events(fetchInfo) {
                 const params = new URLSearchParams({
                     view: options.view || 'calendar',
                     search: options.filters?.search || '',
                     status: options.filters?.status || 'all',
                     type: options.filters?.type || 'all',
                     from: fetchInfo.startStr.slice(0, 10),
-                    to: fetchInfo.endStr.slice(0, 10)
+                    to: fetchInfo.endStr.slice(0, 10),
+                    page_size: '100'
                 });
-                fetchJSON(`/api/workspace/events?${params}`)
-                    .then((events) => {
-                        const items = events.items || events;
-                        successCallback(items.map((item) => ({
-                            id: item.id,
-                            title: options.view === 'children' && item.child_name ? `${item.title} · ${item.child_name}` : item.title,
-                            start: item.start_datetime,
-                            end: item.end_datetime,
-                            classNames: [`app-calendar-event--${(item.status || 'DRAFT').toLowerCase()}`],
-                            extendedProps: { status: item.status }
-                        })));
-                        options.onEvents?.(items);
-                    })
-                    .catch((error) => { console.error('Не удалось загрузить календарь:', error); failureCallback(error); });
+                const first = await fetchJSON(`/api/workspace/events?${params}`);
+                const items = first.items || first;
+                const pages = Math.ceil(first.total / first.page_size);
+                for (let page = 2; page <= pages; page++) {
+                    params.set('page', String(page));
+                    const next = await fetchJSON(`/api/workspace/events?${params}`);
+                    items.push(...next.items);
+                }
+                if (calendarElement.isConnected) options.onEvents?.(items);
+                return items.map((item) => ({
+                    id: item.id,
+                    title: options.view === 'children' && item.child_name ? `${item.title} · ${item.child_name}` : item.title,
+                    start: item.start_datetime,
+                    end: item.end_datetime,
+                    extendedProps: { status: item.status }
+                }));
             },
-            eventClick(info) { window.openEventModal(info.event.id, info.el); },
-            eventDidMount(info) { info.el.style.borderLeft = `3px solid ${(STATUS[info.event.extendedProps.status] || STATUS.DRAFT).color}`; },
-            windowResize() { if (compactCalendar.matches && calendar.view.type !== 'listWeek') calendar.changeView('listWeek'); }
+            eventClick(info) {
+                info.jsEvent.preventDefault();
+                window.openEventModal(info.event.id, info.jsEvent.target.closest('a') || info.el);
+            },
+            eventDidMount(info) {
+                info.el.style.setProperty('--event-status-color', (STATUS[info.event.extendedProps.status] || STATUS.DRAFT).color);
+                if (info.view.type === 'listWeek') {
+                    const link = info.el.querySelector('.fc-list-event-title a');
+                    if (link) {
+                        const url = new URL(window.location.href);
+                        url.searchParams.set('event', info.event.id);
+                        link.href = `${url.pathname}${url.search}`;
+                    }
+                }
+            },
+            windowResize() {
+                if (compactCalendar.matches === isCompact) return;
+                isCompact = compactCalendar.matches;
+                calendar.batchRendering(() => {
+                    calendar.setOption('headerToolbar', isCompact ? compactToolbar : wideToolbar);
+                    calendar.setOption('dayMaxEvents', isCompact ? 2 : false);
+                    if (isCompact && calendar.view.type === 'timeGridWeek') calendar.changeView('listWeek');
+                });
+            }
         });
         calendar.render();
         window.calendar = calendar;

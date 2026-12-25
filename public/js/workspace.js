@@ -1,6 +1,6 @@
 (() => {
     const VIEWS = {
-        calendar: ['Календарь мероприятий', 'Планируйте неделю и быстро находите нужное событие.'],
+        calendar: ['Календарь мероприятий', 'Расписание школьных событий.'],
         mine: ['Мои мероприятия', 'Созданные вами события и записи, требующие внимания.'],
         children: ['События детей', 'Расписание, события и записи ваших детей.'],
         moderation: ['Модерация', 'Заявки ждут решения всех назначенных администраторов.'],
@@ -13,11 +13,15 @@
         notifications: ['Уведомления', 'Все решения, напоминания и изменения по вашим событиям.']
     };
     const LEGACY_VIEWS = { all: 'calendar', archive: 'history' };
+    const DEFAULT_FILTERS = { search: '', status: 'all', type: 'all', from: '', to: '', sort: 'start_asc' };
+    const compactWorkspace = window.matchMedia('(max-width: 760px)');
     const state = {
         bootstrap: null,
         formOptions: null,
         view: 'calendar',
-        filters: { search: '', status: 'all', type: 'all', from: '', to: '', sort: 'start_asc' },
+        filters: { ...DEFAULT_FILTERS },
+        filtersExpanded: false,
+        page: 1,
         charts: {},
         calendar: null,
         selectedModerationEvent: null
@@ -89,6 +93,7 @@
 
     function renderHeader() {
         const [title, summary] = VIEWS[state.view] || VIEWS.calendar;
+        root().dataset.view = state.view;
         const titleNode = document.getElementById('workspaceTitle');
         const summaryNode = document.getElementById('workspaceSummary');
         if (titleNode) titleNode.textContent = title;
@@ -111,17 +116,26 @@
         const cards = state.view === 'moderation'
             ? [['Ожидают решения', pending], ['Опубликовано', counts.approved || 0], ['В истории', counts.archive || 0]]
             : [['Доступно', counts.all || 0], ['Опубликовано', counts.approved || 0], ['На модерации', pending], ['В истории', counts.archive || 0]];
-        overview.innerHTML = `<div class="app-stat-grid">${cards.map(([label, value]) => `<div class="app-stat"><span class="app-stat-label">${label}</span><span class="app-stat-value">${Number(value)}</span></div>`).join('')}</div>`;
+        overview.innerHTML = `<div class="app-stat-grid${cards.length === 3 ? ' app-stat-grid-three' : ''}">${cards.map(([label, value]) => `<div class="app-stat"><span class="app-stat-label">${label}</span><span class="app-stat-value">${Number(value)}</span></div>`).join('')}</div>`;
+    }
+
+    function filterButtonLabel() {
+        const keys = state.view === 'calendar' ? ['status', 'type'] : ['status', 'type', 'sort'];
+        const applied = keys.filter((key) => state.filters[key] !== DEFAULT_FILTERS[key]).length;
+        return applied ? `Фильтры (${applied})` : 'Фильтры';
     }
 
     function filterMarkup() {
         const types = state.bootstrap?.types || [];
-        return `<section class="app-filter-bar" aria-label="Фильтры событий">
-            <label class="app-field"><span class="app-label">Поиск</span><input class="app-input" type="search" data-filter="search" value="${escapeHtml(state.filters.search)}" placeholder="Название, место или организатор"></label>
-            <label class="app-field"><span class="app-label">Статус</span><select class="app-select" data-filter="status"><option value="all">Все статусы</option><option value="APPROVED">Опубликованные</option><option value="WAITING_ADMIN">На модерации</option><option value="REJECTED">Отклонённые</option><option value="CANCELED">Отменённые</option><option value="COMPLETED">Завершённые</option></select></label>
-            <label class="app-field"><span class="app-label">Тип</span><select class="app-select" data-filter="type"><option value="all">Все типы</option>${types.map((type) => `<option value="${Number(type.id)}">${escapeHtml(type.name)}</option>`).join('')}</select></label>
-            <label class="app-field"><span class="app-label">Порядок</span><select class="app-select" data-filter="sort"><option value="start_asc">Сначала ближайшие</option><option value="start_desc">Сначала поздние</option><option value="title">По названию</option></select></label>
-            <button class="app-btn app-btn-secondary" type="button" data-reset-filters>Сбросить</button>
+        return `<section class="app-filter-bar app-event-filters" aria-label="Фильтры событий">
+            <label class="app-field app-event-search"><span class="app-label">Поиск</span><input class="app-input" type="search" data-filter="search" value="${escapeHtml(state.filters.search)}" placeholder="Название или место"></label>
+            <button class="app-btn app-btn-secondary app-filter-toggle" type="button" aria-controls="eventFilterOptions" aria-expanded="${state.filtersExpanded}" data-toggle-filters>${filterButtonLabel()}</button>
+            <div class="app-filter-options" id="eventFilterOptions">
+                <label class="app-field"><span class="app-label">Статус</span><select class="app-select" data-filter="status"><option value="all">Все статусы</option><option value="APPROVED">Опубликованные</option><option value="WAITING_ADMIN">На модерации</option><option value="REJECTED">Отклонённые</option><option value="CANCELED">Отменённые</option><option value="COMPLETED">Завершённые</option></select></label>
+                <label class="app-field"><span class="app-label">Тип</span><select class="app-select" data-filter="type"><option value="all">Все типы</option>${types.map((type) => `<option value="${Number(type.id)}">${escapeHtml(type.name)}</option>`).join('')}</select></label>
+                ${state.view === 'calendar' ? '' : '<label class="app-field"><span class="app-label">Порядок</span><select class="app-select" data-filter="sort"><option value="start_asc">Сначала ближайшие</option><option value="start_desc">Сначала поздние</option><option value="title">По названию</option></select></label>'}
+                <button class="app-btn app-btn-secondary" type="button" data-reset-filters>Сбросить</button>
+            </div>
         </section>`;
     }
 
@@ -150,14 +164,10 @@
         const rows = items.map((event) => `<article class="calendar-approval-item">
             <button class="calendar-approval-open" type="button" data-open-event="${Number(event.id)}">
                 <span><strong>${escapeHtml(event.title)}</strong><small>${formatDate(event.start_datetime)}${event.creator_name ? ` · ${escapeHtml(event.creator_name)}` : ''}</small></span>
-                <span class="app-status app-status-waiting">На модерации</span>
+                <span class="calendar-approval-arrow" aria-hidden="true">›</span>
             </button>
-            <button class="app-btn app-btn-primary" type="button" data-workspace-command="approve" data-event-id="${Number(event.id)}" aria-label="Утвердить: ${escapeHtml(event.title)}">Утвердить</button>
         </article>`).join('');
-        const more = total > items.length
-            ? `<a class="app-btn app-btn-secondary" href="/?view=moderation" data-workspace-view="moderation">Вся очередь · ${total}</a>`
-            : '';
-        return `<div class="calendar-approval-head"><div><p class="app-page-kicker">Быстрое решение</p><h2>Ожидают вашего подтверждения</h2><p>Все статусы видны в календаре. Утверждение учитывается вместе с решениями остальных администраторов.</p></div><span class="app-nav-count">${total}</span></div><div class="calendar-approval-list">${rows}</div>${more ? `<div class="calendar-approval-more">${more}</div>` : ''}`;
+        return `<div class="calendar-approval-head"><div><h2>На модерации</h2><p>Публикация после согласования всеми назначенными администраторами.</p></div><span class="app-nav-count">${total}</span></div><div class="calendar-approval-list">${rows}</div><div class="calendar-approval-more"><a class="app-btn app-btn-secondary" href="/?view=moderation" data-workspace-view="moderation">Открыть очередь</a></div>`;
     }
 
     async function renderCalendarApprovalQueue() {
@@ -184,9 +194,19 @@
         return request(`/api/workspace/events?${params}`);
     }
 
+    function paginationMarkup({ total, page, page_size: pageSize }) {
+        const pages = Math.ceil(total / pageSize);
+        if (pages <= 1) return '';
+        return `<nav class="app-pagination" aria-label="Страницы списка">
+            <button type="button" class="app-btn app-btn-secondary" data-list-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>Назад</button>
+            <span>Стр. ${page} из ${pages}</span>
+            <button type="button" class="app-btn app-btn-secondary" data-list-page="${page + 1}" ${page >= pages ? 'disabled' : ''}>Далее</button>
+        </nav>`;
+    }
+
     async function renderCalendar() {
         const area = content();
-        area.innerHTML = `${filterMarkup()}<section class="calendar-approval-queue app-surface" id="calendarApprovalQueue" aria-live="polite" hidden></section><section class="calendar-workspace"><div class="calendar-workspace-grid"><div class="app-surface app-surface-pad"><div id="calendar"></div></div><aside class="app-surface app-agenda" aria-label="Ближайшие события"><div class="app-section-head"><h2>Ближайшее</h2><span id="agendaCount" class="app-help"></span></div><div id="agendaList" class="app-event-list"><div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка…</div></div></div></aside></div></section>`;
+        area.innerHTML = `${filterMarkup()}<div class="calendar-stack"><section class="calendar-approval-queue app-surface" id="calendarApprovalQueue" aria-live="polite" hidden></section><section class="calendar-workspace" aria-label="Расписание"><div class="calendar-workspace-grid"><div class="app-surface app-surface-pad app-calendar-panel"><div id="calendar"></div></div><aside class="app-surface app-agenda" aria-label="Ближайшие события"><div class="app-section-head"><h2>Ближайшее</h2><span id="agendaCount" class="app-help"></span></div><div id="agendaList" class="app-event-list"><div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка…</div></div></div></aside></div></section></div>`;
         selectFilters(area);
         const onEvents = (items) => {
             const agenda = document.getElementById('agendaList');
@@ -202,39 +222,82 @@
 
     async function renderList() {
         const area = content();
-        area.innerHTML = `${filterMarkup()}<section class="app-surface app-list-surface" id="eventList"><div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка событий…</div></div></section>`;
+        area.innerHTML = `${filterMarkup()}<section class="app-surface app-list-surface" id="eventList"></section>`;
         selectFilters(area);
-        try {
-            const data = await fetchEvents();
-            const list = document.getElementById('eventList');
-            if (!list) return;
-            list.innerHTML = data.items.length ? `<div class="app-list-head"><span>${data.total} ${data.total === 1 ? 'событие' : 'событий'}</span></div><div class="app-event-list">${data.items.map((event) => eventRow(event)).join('')}</div>` : emptyMarkup();
-        } catch (error) { area.innerHTML = `<div class="app-alert app-alert-danger">${escapeHtml(error.message || 'Не удалось загрузить события.')}</div>`; }
+        await renderEventResults();
     }
 
     async function renderModeration() {
         const area = content();
-        area.innerHTML = `${filterMarkup()}<section class="moderation-workspace"><div class="app-surface moderation-queue" id="moderationQueue"><div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка заявок…</div></div></div><aside class="app-surface moderation-detail" id="moderationDetail"><div class="moderation-placeholder"><h2>Выберите заявку</h2><p>Детали и действия появятся здесь без перехода на отдельную страницу.</p></div></aside></section>`;
+        state.selectedModerationEvent = null;
+        area.innerHTML = `${filterMarkup()}<section class="moderation-workspace"><div class="app-surface moderation-queue" id="moderationQueue"></div><aside class="app-surface moderation-detail" id="moderationDetail">${moderationPlaceholder()}</aside></section>`;
         selectFilters(area);
-        try {
-            const data = await fetchEvents({ view: 'moderation' });
-            const queue = document.getElementById('moderationQueue');
-            if (!queue) return;
-            queue.innerHTML = data.items.length ? `<div class="app-section-head"><h2>Очередь</h2><span>${data.total}</span></div><div class="app-event-list">${data.items.map((event) => eventRow(event, { selected: Number(event.id) === state.selectedModerationEvent })).join('')}</div>` : emptyMarkup('Заявок нет', 'Все доступные заявки обработаны.');
-            if (data.items.length && !state.selectedModerationEvent && !window.matchMedia('(max-width: 760px)').matches) selectModeration(data.items[0].id);
-        } catch (error) { area.innerHTML = `<div class="app-alert app-alert-danger">${escapeHtml(error.message || 'Не удалось загрузить очередь.')}</div>`; }
+        await renderEventResults();
     }
 
-    async function selectModeration(eventId) {
+    function moderationPlaceholder() {
+        return '<div class="moderation-placeholder"><h2>Выберите заявку</h2></div>';
+    }
+
+    let resultsRevision = 0;
+    async function renderEventResults({ focusResults = false } = {}) {
+        const moderation = state.view === 'moderation';
+        const list = document.getElementById(moderation ? 'moderationQueue' : 'eventList');
+        if (!list) return;
+        const revision = ++resultsRevision;
+        if (moderation) closeModeration();
+        list.setAttribute('aria-busy', 'true');
+        list.innerHTML = '<div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка…</div></div>';
+        try {
+            const data = await fetchEvents({ page: state.page });
+            if (!list.isConnected || revision !== resultsRevision) return;
+            if (data.total > 0 && !data.items.length && state.page > 1) {
+                state.page = Math.ceil(data.total / data.page_size);
+                return renderEventResults({ focusResults });
+            }
+            const heading = moderation ? `Заявок в очереди: ${data.total}` : `Найдено: ${data.total}`;
+            const empty = moderation && Object.keys(DEFAULT_FILTERS).every((key) => state.filters[key] === DEFAULT_FILTERS[key])
+                ? emptyMarkup('Заявок нет', 'Все доступные заявки обработаны.') : emptyMarkup();
+            list.innerHTML = data.items.length ? `<h2 class="app-list-head">${heading}</h2><div class="app-event-list">${data.items.map((event) => eventRow(event)).join('')}</div>${paginationMarkup(data)}` : empty;
+            if (focusResults) list.querySelector('[data-open-event]')?.focus();
+            if (data.items.length && moderation && !compactWorkspace.matches) selectModeration(data.items[0].id);
+        } catch (error) {
+            if (revision === resultsRevision) list.innerHTML = `<div class="app-alert app-alert-danger">${escapeHtml(error.message || 'Не удалось загрузить события.')}</div>`;
+        } finally {
+            if (revision === resultsRevision) list.removeAttribute('aria-busy');
+        }
+    }
+
+    function closeModeration({ restoreFocus = false } = {}) {
+        const eventId = state.selectedModerationEvent;
+        state.selectedModerationEvent = null;
+        const detail = document.getElementById('moderationDetail');
+        if (!detail) return;
+        detail.classList.remove('is-open');
+        detail.innerHTML = moderationPlaceholder();
+        const selected = document.querySelector('#moderationQueue .is-selected');
+        selected?.classList.remove('is-selected');
+        if (restoreFocus && eventId) selected?.focus();
+    }
+
+    async function selectModeration(eventId, opener) {
         state.selectedModerationEvent = Number(eventId);
         const detail = document.getElementById('moderationDetail');
         if (!detail) return window.openEventModal?.(eventId);
-        detail.innerHTML = '<div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка заявки…</div></div>';
+        const back = '<button class="app-btn app-btn-quiet moderation-back" type="button" data-close-moderation>← К очереди</button>';
+        const body = document.createElement('div');
+        detail.classList.add('is-open');
+        detail.innerHTML = back;
+        detail.append(body);
+        body.innerHTML = '<div class="app-modal-loading" role="status"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка заявки…</div></div>';
+        document.querySelectorAll('#moderationQueue [data-open-event]').forEach((row) => row.classList.toggle('is-selected', Number(row.dataset.openEvent) === state.selectedModerationEvent));
+        if (opener && compactWorkspace.matches) detail.querySelector('[data-close-moderation]').focus();
         try {
             const event = await request(`/api/events/${encodeURIComponent(eventId)}`);
-            detail.innerHTML = `<div class="moderation-detail-head"><div><button class="app-btn app-btn-quiet moderation-back" type="button" data-close-moderation>К очереди</button><span class="app-status app-status-${statusClass(event.status)}">${statusText(event.status)}</span><h2>${escapeHtml(event.title)}</h2></div><button class="app-btn app-btn-secondary" type="button" data-open-event="${Number(event.id)}">Открыть</button></div><dl class="app-detail-list"><div><dt>Когда</dt><dd>${formatDate(event.start_datetime)}</dd></div><div><dt>Организатор</dt><dd>${escapeHtml(event.creator_name || 'Неизвестен')}</dd></div><div><dt>Аудитория</dt><dd>${escapeHtml(event.audience_name || 'Не указана')}</dd></div>${event.description ? `<div><dt>Описание</dt><dd>${escapeHtml(event.description)}</dd></div>` : ''}</dl><div class="app-actions-row moderation-actions"><button class="app-btn app-btn-primary" type="button" data-workspace-command="approve" data-event-id="${Number(event.id)}">Подтвердить</button><button class="app-btn app-btn-danger" type="button" data-workspace-command="reject" data-event-id="${Number(event.id)}">Отклонить</button></div>`;
-            document.querySelectorAll('#moderationQueue [data-open-event]').forEach((row) => row.classList.toggle('is-selected', Number(row.dataset.openEvent) === state.selectedModerationEvent));
-        } catch (error) { detail.innerHTML = `<div class="app-alert app-alert-danger">${escapeHtml(error.message || 'Не удалось загрузить заявку.')}</div>`; }
+            const actions = event.can_approve_assigned && event.status === 'WAITING_ADMIN'
+                ? `<div class="app-actions-row moderation-actions"><button class="app-btn app-btn-primary" type="button" data-workspace-command="approve" data-event-id="${Number(event.id)}">Подтвердить</button><button class="app-btn app-btn-danger" type="button" data-workspace-command="reject" data-event-id="${Number(event.id)}">Отклонить</button></div>` : '';
+            body.innerHTML = `<div class="moderation-detail-head"><div><span class="app-status app-status-${statusClass(event.status)}">${statusText(event.status)}</span><h2>${escapeHtml(event.title)}</h2></div><button class="app-btn app-btn-secondary" type="button" data-open-event="${Number(event.id)}">Все детали</button></div><dl class="app-detail-list"><div><dt>Когда</dt><dd>${formatDate(event.start_datetime)}</dd></div><div><dt>Организатор</dt><dd>${escapeHtml(event.creator_name || 'Неизвестен')}</dd></div><div><dt>Аудитория</dt><dd>${escapeHtml(event.audience_name || 'Не указана')}</dd></div>${event.description ? `<div><dt>Описание</dt><dd>${escapeHtml(event.description)}</dd></div>` : ''}</dl>${actions}`;
+        } catch (error) { body.innerHTML = `<div class="app-alert app-alert-danger" role="alert">${escapeHtml(error.message || 'Не удалось загрузить заявку.')}</div>`; }
     }
 
     function analyticsMarkup() {
@@ -543,7 +606,16 @@
         if (command === 'reject' || command === 'cancel' || command === 'delete') return window.openReasonModal?.(eventId, command);
         if (command === 'review') { const event = await request(`/api/events/${eventId}`); return window.openReviewModal?.(eventId, event.review_text || ''); }
         if (command === 'approve') {
-            try { const result = await formRequest(`/events/admin-approve/${eventId}`); closeDialog('eventModal'); await refreshBootstrap(); await renderCurrent(); notify(result.scope === 'moderation' ? 'Подтверждение сохранено. Ожидаются остальные администраторы.' : 'Мероприятие опубликовано.'); } catch (error) { notify(error.message, 'danger'); }
+            if (button.disabled) return;
+            button.disabled = true;
+            try {
+                const result = await formRequest(`/events/admin-approve/${eventId}`);
+                closeDialog('eventModal');
+                notify(result.scope === 'moderation' ? 'Подтверждение сохранено. Ожидаются остальные администраторы.' : 'Мероприятие опубликовано.');
+                await refreshBootstrap();
+                await renderCurrent();
+            } catch (error) { notify(error.message, 'danger'); }
+            finally { button.disabled = false; }
             return;
         }
         if (command === 'resend') {
@@ -591,6 +663,7 @@
             return;
         }
         const allowed = state.bootstrap?.navigation?.some((item) => item.view === view) || view === 'calendar';
+        state.page = 1;
         state.view = allowed && VIEWS[view] ? view : 'calendar';
         setURL({ view: state.view, event: null, compose: null }, { replace });
         await renderCurrent();
@@ -600,22 +673,52 @@
         const next = urlState();
         state.view = next.view;
         state.filters = next.filters;
+        state.page = 1;
         if (replace) setURL({ view: state.view, ...state.filters }, { replace: true });
         await renderCurrent();
         if (next.compose && !state.bootstrap?.selected_child) openComposer(next.compose, next.event || null);
         else if (next.event) window.openEventModal?.(next.event);
     }
 
+    function refreshFilteredEvents() {
+        state.page = 1;
+        if (state.calendar) return state.calendar.refetchEvents();
+        return renderEventResults();
+    }
+
     function attachEvents() {
         document.addEventListener('click', async (event) => {
             const navigation = event.target.closest('[data-workspace-view]');
-            if (navigation && navigation.tagName === 'A') { event.preventDefault(); await navigate(navigation.dataset.workspaceView); return; }
+            if (navigation && navigation.tagName === 'A') {
+                event.preventDefault();
+                if (navigation.closest('#sidebar')) closeDialog('sidebar');
+                await navigate(navigation.dataset.workspaceView);
+                return;
+            }
             const compose = event.target.closest('[data-compose]'); if (compose) return openComposer(compose.dataset.compose, null, compose);
             const open = event.target.closest('[data-open-event]');
-            if (open) { const eventId = Number(open.dataset.openEvent); if (state.view === 'moderation' && open.closest('#moderationQueue')) selectModeration(eventId); else window.openEventModal?.(eventId, open); return; }
+            if (open) { const eventId = Number(open.dataset.openEvent); if (state.view === 'moderation' && open.closest('#moderationQueue')) selectModeration(eventId, open); else window.openEventModal?.(eventId, open); return; }
             const command = event.target.closest('[data-workspace-command]'); if (command) { event.preventDefault(); runCommand(command); return; }
-            if (event.target.closest('[data-close-moderation]')) { state.selectedModerationEvent = null; await renderModeration(); return; }
-            if (event.target.closest('[data-reset-filters]')) { state.filters = { search: '', status: 'all', type: 'all', from: '', to: '', sort: 'start_asc' }; setURL(state.filters, { replace: true }); await renderCurrent(); return; }
+            if (event.target.closest('[data-close-moderation]')) { closeModeration({ restoreFocus: true }); return; }
+            const page = event.target.closest('[data-list-page]');
+            if (page) { state.page = Number(page.dataset.listPage); await renderEventResults({ focusResults: true }); return; }
+            const filterToggle = event.target.closest('[data-toggle-filters]');
+            if (filterToggle) {
+                state.filtersExpanded = !state.filtersExpanded;
+                filterToggle.setAttribute('aria-expanded', String(state.filtersExpanded));
+                return;
+            }
+            if (event.target.closest('[data-reset-filters]')) {
+                clearTimeout(state.searchTimer);
+                Object.assign(state.filters, DEFAULT_FILTERS);
+                const search = document.querySelector('[data-filter="search"]');
+                if (search) search.value = '';
+                selectFilters(content());
+                content().querySelector('[data-toggle-filters]').textContent = filterButtonLabel();
+                setURL(state.filters, { replace: true });
+                await refreshFilteredEvents();
+                return;
+            }
             if (event.target.closest('[data-mark-notifications]')) { await formRequest('/api/notifications/mark-all-read'); await refreshBootstrap(); await renderCurrent(); return; }
             const notification = event.target.closest('[data-notification-id]');
             if (notification) { await formRequest(`/api/notifications/${notification.dataset.notificationId}/read`); await refreshBootstrap(); const eventId = Number(notification.dataset.notificationEvent); if (eventId) window.openEventModal?.(eventId, notification); else renderCurrent(); }
@@ -623,14 +726,20 @@
         document.addEventListener('input', (event) => {
             const field = event.target.closest('[data-filter]');
             if (!field || field.dataset.filter !== 'search') return;
-            state.filters.search = field.value; clearTimeout(state.searchTimer); state.searchTimer = setTimeout(() => { setURL({ search: state.filters.search }, { replace: true }); state.calendar ? state.calendar.refetchEvents() : renderCurrent(); }, 250);
+            state.filters.search = field.value;
+            clearTimeout(state.searchTimer);
+            state.searchTimer = setTimeout(() => {
+                setURL({ search: state.filters.search }, { replace: true });
+                if (field.isConnected) refreshFilteredEvents();
+            }, 250);
         });
         document.addEventListener('change', (event) => {
             const field = event.target.closest('[data-filter]');
-            if (!field) return;
+            if (!field || field.dataset.filter === 'search') return;
             state.filters[field.dataset.filter] = field.value;
+            content().querySelector('[data-toggle-filters]').textContent = filterButtonLabel();
             setURL({ [field.dataset.filter]: field.value }, { replace: true });
-            state.calendar ? state.calendar.refetchEvents() : renderCurrent();
+            refreshFilteredEvents();
         });
         window.addEventListener('popstate', () => routeFromLocation({ replace: false }));
         dialog('eventComposer')?.addEventListener('close', () => setURL({ compose: null, event: null }, { replace: true }));
