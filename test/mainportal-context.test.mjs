@@ -58,6 +58,6 @@ test('single-event link resolves a staff-parent child without broadening list or
 test('approval requires both current admin service role and this event assignment',async()=>{
     const directory={query:async()=>[[{role_id:2},{role_id:5}]]};
     const event={id:7,status:'WAITING_ADMIN',created_by:40};
-    assert.deepEqual(await mainportalEventAccess({query:async()=>[[{id:1}]]},directory,10,event,9),{read:true,approve:true});
+    assert.deepEqual(await mainportalEventAccess({query:async()=>[[{id:1}]]},directory,10,event,9),{read:true,approve:true,approvalId:1});
     assert.deepEqual(await mainportalEventAccess({query:async()=>[[]]},directory,10,event,9),{read:false,approve:false});
 });

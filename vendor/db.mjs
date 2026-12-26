@@ -23,6 +23,8 @@ function createPool(options, label) {
 
 /** Calendar owns and writes only its domain database. */
 export const calendarPool = createPool({
+    // School DATETIME columns use Moscow wall time, independent of Node's host TZ.
+    timezone: '+03:00',
     host: process.env.DB_HOST,
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,

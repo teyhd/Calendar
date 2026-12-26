@@ -56,6 +56,11 @@ test('family landing survives login and revalidates the selected child for lists
     const cb = await get('/api/cb?code=fixture&state=' + nonce, lastCookie(login, 'calendar.auth.state'));
     assert.equal(cb.headers.get('location'), '/?child_id=22');
     const cookie = lastCookie(cb, 'calendar.sid');
+    const deepLink = await get('/?view=moderation&event=43&redirect=https://example.org/');
+    const deepLogin = await get(deepLink.headers.get('location'));
+    const deepNonce = new URL(deepLogin.headers.get('location')).searchParams.get('state');
+    const returned = await get('/api/cb?code=fixture&state=' + deepNonce, lastCookie(deepLogin, 'calendar.auth.state'));
+    assert.equal(returned.headers.get('location'), '/?event=43&view=moderation');
     const workspace = await (await get('/api/workspace?child_id=22', cookie)).json();
     assert.equal(workspace.user.id, parent.id);
     assert.equal(workspace.user.type, 2);

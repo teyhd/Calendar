@@ -75,37 +75,61 @@
 
     function registrationMarkup(eventId) {
         const role = workspaceRole();
+        const selectedChild = window.workspaceBootstrap?.selected_child;
+        if (selectedChild) return `<section class="app-detail-panel" id="registrationPanel" hidden><h3>Запись ребёнка</h3><p>${escapeHtml(selectedChild.name)}</p><div class="app-actions-row" id="registrationAction"></div></section>`;
         if (![1, 6].includes(role)) return '';
         if (role === 6) {
             const children = window.workspaceBootstrap?.children || [];
             const choices = children.map((child) => `<option value="${Number(child.id)}">${escapeHtml(child.name)}${child.class_name ? ` · ${escapeHtml(child.class_name)}` : ''}</option>`).join('');
-            return `<section class="app-detail-panel" id="registrationPanel"><h3>Запись ребёнка</h3>${choices ? `<label class="app-field"><span class="app-label">Участник</span><select class="app-select" id="registrationChild">${choices}</select></label><div class="app-actions-row" id="registrationAction"></div>` : '<p>В SSO нет детей, доступных для записи.</p>'}</section>`;
+            return `<section class="app-detail-panel" id="registrationPanel" hidden><h3>Запись ребёнка</h3>${choices ? `<label class="app-field"><span class="app-label">Участник</span><select class="app-select" id="registrationChild">${choices}</select></label><div class="app-actions-row" id="registrationAction"></div>` : ''}</section>`;
         }
-        return '<section class="app-detail-panel" id="registrationPanel"><h3>Участие</h3><div class="app-actions-row" id="registrationAction"></div></section>';
+        return '<section class="app-detail-panel" id="registrationPanel" hidden><h3>Участие</h3><div class="app-actions-row" id="registrationAction"></div></section>';
     }
 
     function renderRegistrationAction(event) {
         const container = document.getElementById('registrationAction');
         if (!container) return;
+        const panel = document.getElementById('registrationPanel');
+        const badge = document.getElementById('registrationOpenBadge');
         const role = workspaceRole();
         const selectedChild = document.getElementById('registrationChild');
+        let revision = 0;
+        let availableForAnotherChild = false;
+        const check = (childId) => fetchJSON(`/api/events/${encodeURIComponent(event.id)}/is-registered${childId ? `?child_id=${encodeURIComponent(childId)}` : ''}`);
         const update = async () => {
-            const childId = role === 6 ? Number(selectedChild?.value || 0) : 0;
-            if (role === 6 && !childId) return;
+            const currentRevision = ++revision;
+            const childId = Number(window.workspaceBootstrap?.selected_child?.id || (role === 6 ? selectedChild?.value : 0) || 0);
+            if ((role === 6 || window.workspaceBootstrap?.selected_child) && !childId) return;
             container.innerHTML = '<span class="app-help">Проверяем запись…</span>';
             try {
-                const query = childId ? `?child_id=${encodeURIComponent(childId)}` : '';
-                const result = await fetchJSON(`/api/events/${encodeURIComponent(event.id)}/is-registered${query}`);
+                const result = await check(childId);
+                if (currentRevision !== revision || !container.isConnected) return;
+                panel.hidden = !(result.registered || result.can_register || availableForAnotherChild);
+                if (badge) badge.hidden = !result.can_register;
                 const childAttribute = childId ? `data-child-id="${childId}"` : '';
                 container.innerHTML = result.registered
-                    ? commandButton('unregister', event.id, 'Отменить запись', 'app-btn app-btn-danger', childAttribute)
-                    : commandButton('register', event.id, role === 6 ? 'Записать ребёнка' : 'Записаться', 'app-btn app-btn-primary', childAttribute);
+                    ? (result.can_unregister ? commandButton('unregister', event.id, 'Отменить запись', 'app-btn app-btn-danger', childAttribute) : '<span class="app-help">Запись нельзя отменить.</span>')
+                    : (result.can_register ? commandButton('register', event.id, childId ? 'Записать ребёнка' : 'Записаться', 'app-btn app-btn-primary', childAttribute) : '<span class="app-help">Запись недоступна для этого участника.</span>');
             } catch (error) {
-                container.innerHTML = '<span class="app-help">Не удалось проверить запись.</span>';
+                if (currentRevision !== revision || !container.isConnected) return;
+                panel.hidden = false;
+                if (badge) badge.hidden = true;
+                container.textContent = error.message || 'Не удалось проверить запись.';
             }
         };
         selectedChild?.addEventListener('change', update);
-        update();
+        if (selectedChild && selectedChild.options.length > 1) {
+            const currentRevision = ++revision;
+            Promise.allSettled([...selectedChild.options].map((option) => check(Number(option.value))))
+                .then((results) => {
+                    if (currentRevision !== revision || !container.isConnected) return;
+                    const eligible = results.findIndex((result) => result.status === 'fulfilled' && (result.value.registered || result.value.can_register));
+                    availableForAnotherChild = eligible !== -1;
+                    if (eligible !== -1) selectedChild.selectedIndex = eligible;
+                    else if (results.every((result) => result.status === 'fulfilled')) return;
+                    update();
+                });
+        } else update();
     }
 
     async function loadParticipants(eventId) {
@@ -118,29 +142,29 @@
         } catch { if (list) list.innerHTML = '<span class="app-help">Не удалось загрузить список</span>'; }
     }
 
-    async function loadApprovals(eventId) {
+    async function loadApprovals(eventId, eventStatus) {
         const list = document.getElementById('approvalsList');
+        const heading = document.getElementById('approvalsHeading');
         try {
             const approvals = await fetchJSON(`/api/events/${encodeURIComponent(eventId)}/approvals`);
-            const pending = approvals.filter((approval) => approval.status === 'pending').length;
-            const heading = document.getElementById('approvalsHeading');
-            if (heading) heading.textContent = pending ? `Согласование · ждём ${pending}` : 'Согласование завершено';
-            if (list) list.innerHTML = approvals.length ? approvals.map((approval) => `<div><strong>${escapeHtml(approval.user_name)}</strong><br><span class="app-help">${approval.status === 'approved' ? 'Подтверждено' : approval.status === 'rejected' ? 'Отклонено' : 'Ожидает решения'}${approval.comment ? ` · ${escapeHtml(approval.comment)}` : ''}</span></div>`).join('') : '<span class="app-help">Нет данных по согласованию</span>';
+            if (heading) heading.textContent = eventStatus === 'WAITING_ADMIN' ? 'Ожидается решение администратора' : 'Решение по согласованию';
+            if (list) list.innerHTML = approvals.length ? approvals.map((approval) => `<div><strong>${escapeHtml(approval.user_name)}</strong><br><span class="app-help">${approval.status === 'approved' ? 'Подтверждено' : approval.status === 'rejected' ? 'Отклонено' : approval.status === 'not_required' ? 'Решение не требовалось' : eventStatus === 'WAITING_ADMIN' ? 'Ожидает решения' : 'Без решения'}${approval.comment ? ` · ${escapeHtml(approval.comment)}` : ''}</span></div>`).join('') : '<span class="app-help">Нет данных по согласованию</span>';
         } catch { if (list) list.innerHTML = '<span class="app-help">Не удалось загрузить данные</span>'; }
     }
 
     function eventActions(event, isOwner, isAdmin) {
         const actions = [];
-        const canEdit = isAdmin || (isOwner && ['WAITING_ADMIN', 'REJECTED'].includes(event.status));
+        const canManage = Boolean(window.workspaceBootstrap?.user?.permissions?.create_event) && (isAdmin || isOwner);
+        const canEdit = canManage && ['WAITING_ADMIN', 'REJECTED'].includes(event.status);
         if (canEdit) actions.push(commandButton('edit', event.id, 'Редактировать', 'app-btn app-btn-primary'));
-        if (isOwner && event.status === 'REJECTED') actions.push(commandButton('copy', event.id, 'Повторить', 'app-btn app-btn-warning'));
-        if (isOwner && event.status === 'REJECTED') actions.push(commandButton('resend', event.id, 'Отправить повторно', 'app-btn app-btn-secondary'));
-        if ((isOwner || isAdmin) && event.status === 'APPROVED') actions.push(commandButton('complete', event.id, 'Завершить', 'app-btn app-btn-primary'));
-        if (isOwner && ['WAITING_ADMIN', 'REJECTED'].includes(event.status)) actions.push(commandButton('delete', event.id, 'Удалить', 'app-btn app-btn-danger'));
-        if (event.can_approve_assigned && event.status === 'WAITING_ADMIN') actions.push(commandButton('approve', event.id, 'Подтвердить', 'app-btn app-btn-primary'));
-        if (event.can_approve_assigned && event.status === 'WAITING_ADMIN') actions.push(commandButton('reject', event.id, 'Отклонить', 'app-btn app-btn-danger'));
+        if (canManage && isOwner && event.status === 'REJECTED') actions.push(commandButton('copy', event.id, 'Повторить', 'app-btn app-btn-warning'));
+        if (canManage && isOwner && event.status === 'REJECTED') actions.push(commandButton('resend', event.id, 'Отправить повторно', 'app-btn app-btn-secondary'));
+        if (canManage && event.status === 'APPROVED') actions.push(commandButton('complete', event.id, 'Завершить', 'app-btn app-btn-primary'));
+        if (canManage && isOwner && ['WAITING_ADMIN', 'REJECTED'].includes(event.status)) actions.push(commandButton('delete', event.id, 'Удалить', 'app-btn app-btn-danger'));
+        if (event.can_approve_assigned && event.status === 'WAITING_ADMIN') actions.push(commandButton('approve', event.id, 'Подтвердить', 'app-btn app-btn-primary', `data-approval-id="${Number(event.assigned_approval_id)}"`));
+        if (event.can_approve_assigned && event.status === 'WAITING_ADMIN') actions.push(commandButton('reject', event.id, 'Отклонить', 'app-btn app-btn-danger', `data-approval-id="${Number(event.assigned_approval_id)}"`));
         if (isAdmin && ['APPROVED', 'WAITING_ADMIN'].includes(event.status)) actions.push(commandButton('cancel', event.id, 'Отменить', 'app-btn app-btn-danger'));
-        if ((isOwner || isAdmin) && event.status === 'COMPLETED') actions.push(commandButton('review', event.id, event.review_text ? 'Изменить отзыв' : 'Добавить отзыв', 'app-btn app-btn-secondary'));
+        if (event.can_review && event.status === 'COMPLETED') actions.push(commandButton('review', event.id, event.review_text ? 'Изменить отзыв' : 'Добавить отзыв', 'app-btn app-btn-secondary'));
         return actions.join('');
     }
 
@@ -160,12 +184,12 @@
             const familyView = Boolean(window.workspaceBootstrap?.selected_child);
             const isOwner = !familyView && Number(event.created_by) === userId;
             const isAdmin = !familyView && role === 5;
-            const registrationEnabled = (!familyView || role === 6) && [1, true].includes(event.is_registration_enabled);
+            const canCheckRegistration = event.status === 'APPROVED' && (familyView || [1, 6].includes(role));
             title.textContent = event.title || 'Мероприятие';
             body.innerHTML = `
                 <div class="app-detail-layout">
                     <section>
-                        <div class="app-detail-statuses"><span class="app-status app-status-${status.className}">${status.text}</span><span class="app-type">${escapeHtml(event.type_name || 'Без типа')}</span>${event.is_admin_event ? '<span class="app-type">Административное</span>' : ''}${registrationEnabled ? '<span class="app-type">Запись открыта</span>' : ''}</div>
+                        <div class="app-detail-statuses"><span class="app-status app-status-${status.className}">${status.text}</span><span class="app-type">${escapeHtml(event.type_name || 'Без типа')}</span>${event.is_admin_event ? '<span class="app-type">Административное</span>' : ''}<span class="app-type" id="registrationOpenBadge" hidden>Запись открыта</span></div>
                         <dl class="app-detail-list">
                             <div><dt>Дата и время</dt><dd>${formatDate(event.start_datetime)} — ${formatDate(event.end_datetime)}</dd></div>
                             ${event.location ? `<div><dt>Место</dt><dd>${escapeHtml(event.location)}</dd></div>` : ''}
@@ -180,15 +204,15 @@
                         ${event.review_text ? `<section class="app-detail-panel app-section-gap"><h3>Отзыв</h3><p>${escapeHtml(event.review_text)}</p></section>` : ''}
                     </section>
                     <aside class="app-detail-aside">
-                        <section class="app-detail-panel"><h3>Статус</h3><span class="app-status app-status-${status.className}">${status.text}</span>${event.status === 'WAITING_ADMIN' ? '<p>Публикация произойдёт после подтверждения всех назначенных администраторов.</p>' : ''}</section>
+                        <section class="app-detail-panel"><h3>Статус</h3><span class="app-status app-status-${status.className}">${status.text}</span>${event.status === 'WAITING_ADMIN' ? '<p>Для публикации достаточно подтверждения одного администратора. Первое решение окончательно.</p>' : ''}</section>
                         ${isOwner || isAdmin ? '<section class="app-detail-panel"><h3>Участники <span id="participantsCount">0</span></h3><div id="participantsList" class="app-detail-rows"><span class="app-help">Загрузка…</span></div></section>' : ''}
-                        ${isAdmin ? '<section class="app-detail-panel"><h3 id="approvalsHeading">Согласование</h3><div id="approvalsList" class="app-detail-rows"><span class="app-help">Загрузка…</span></div></section>' : ''}
-                        ${registrationEnabled && event.status === 'APPROVED' ? registrationMarkup(event.id) : ''}
+                        ${isOwner || isAdmin ? '<section class="app-detail-panel"><h3 id="approvalsHeading">Согласование</h3><div id="approvalsList" class="app-detail-rows"><span class="app-help">Загрузка…</span></div></section>' : ''}
+                        ${canCheckRegistration ? registrationMarkup(event.id) : ''}
                     </aside>
                 </div>`;
             if (isOwner || isAdmin) loadParticipants(event.id);
-            if (isAdmin) loadApprovals(event.id);
-            if (registrationEnabled && event.status === 'APPROVED') renderRegistrationAction(event);
+            if (isOwner || isAdmin) loadApprovals(event.id, event.status);
+            if (canCheckRegistration) renderRegistrationAction(event);
             footer.innerHTML = `<span></span><div class="app-actions-row">${eventActions(event, isOwner, isAdmin)}<button type="button" class="app-btn app-btn-secondary" data-dialog-close>Закрыть</button></div>`;
         }
     };

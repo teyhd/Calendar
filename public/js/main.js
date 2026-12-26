@@ -82,23 +82,38 @@
         document.getElementById('submitReviewBtn')?.addEventListener('click', () => submitReview());
     });
 
+    let eventModalRevision = 0;
     window.openEventModal = function openEventModal(eventId, opener) {
+        const revision = ++eventModalRevision;
         const modalBody = document.getElementById('eventModalBody');
+        const modalFooter = document.getElementById('eventModalFooter');
+        const modalTitle = document.getElementById('eventModalLabel');
+        if (modalFooter) modalFooter.replaceChildren();
+        if (modalTitle) modalTitle.textContent = 'Мероприятие';
         if (modalBody) modalBody.innerHTML = '<div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка информации…</div></div>';
         openDialog('eventModal', opener);
         const child = window.workspaceBootstrap?.selected_child;
         request(`/api/events/${encodeURIComponent(eventId)}${child ? `?child_id=${child.id}` : ''}`)
             .then((eventData) => {
+                if (revision !== eventModalRevision || !dialogById('eventModal')?.open) return;
                 if (!window.calendarUI) throw new Error('Модуль календаря недоступен');
                 window.calendarUI.renderEvent(eventData);
             })
-            .catch((error) => { if (modalBody) modalBody.innerHTML = `<div class="app-alert app-alert-danger">${error.message || 'Не удалось загрузить информацию.'}</div>`; });
+            .catch((error) => {
+                if (revision !== eventModalRevision || !dialogById('eventModal')?.open || !modalBody) return;
+                modalBody.replaceChildren();
+                const alert = document.createElement('div');
+                alert.className = 'app-alert app-alert-danger';
+                alert.textContent = error.message || 'Не удалось загрузить информацию.';
+                modalBody.append(alert);
+            });
     };
 
-    window.openReasonModal = function openReasonModal(eventId, action) {
+    window.openReasonModal = function openReasonModal(eventId, action, approvalId) {
         const titles = { reject: 'Отклонить мероприятие', cancel: 'Отменить мероприятие', cancel_registration: 'Отменить запись', delete: 'Удалить мероприятие' };
         document.getElementById('reasonEventId').value = eventId;
         document.getElementById('reasonAction').value = action;
+        document.getElementById('reasonModal').dataset.approvalId = approvalId || '';
         document.getElementById('reasonText').value = '';
         document.getElementById('reasonModalLabel').textContent = titles[action] || 'Укажите причину';
         const submit = document.getElementById('submitReasonBtn');
@@ -117,7 +132,7 @@
     };
 
     async function submitReason(eventId, action, reason) {
-        const body = action === 'reject' ? { rejection_reason: reason } : action === 'cancel' ? { cancel_reason: reason } : {};
+        const body = action === 'reject' ? { rejection_reason: reason, approval_id: document.getElementById('reasonModal').dataset.approvalId } : action === 'cancel' ? { cancel_reason: reason } : {};
         const url = action === 'reject' ? `/events/reject/${encodeURIComponent(eventId)}`
             : action === 'cancel' ? `/events/cancel/${encodeURIComponent(eventId)}`
             : action === 'cancel_registration' ? `/api/events/${encodeURIComponent(eventId)}/unregister`

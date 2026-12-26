@@ -5,7 +5,6 @@ import test from 'node:test';
 process.env.NODE_ENV = 'test';
 const {
     normalizedEventStatus,
-    shouldPublishAfterApproval,
     workspaceURL,
     workspaceDefaultView,
     workspaceNavigation,
@@ -146,10 +145,4 @@ test('my calendar matches personal audiences and registrations inside existing c
     assert.deepEqual(ids(await workspaceEventsFor(parent, mine)), [1, 3, 4, 5, 7, 8]);
     assert.deepEqual(ids(await workspaceEventsFor(parent, mine, child)), [1, 3, 4, 5, 7]);
     assert.deepEqual(ids(await workspaceEventsFor(parent, mine, otherChild)), [8]);
-});
-
-test('an event is published only when no assigned administrator is still pending', () => {
-    assert.equal(shouldPublishAfterApproval(2), false);
-    assert.equal(shouldPublishAfterApproval(1), false);
-    assert.equal(shouldPublishAfterApproval(0), true);
 });

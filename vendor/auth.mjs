@@ -79,7 +79,20 @@ export function requirePageAuth(req, res, next) {
     if (req.authUser?.permissions?.use_calendar) return next();
     if (req.authUser) return res.status(403).send('Нет доступа к календарю');
     if (!authConfigured()) return res.status(503).send('SSO не настроен');
-    return res.redirect(childId ? `/api/auth/login?child_id=${childId}` : '/api/auth/login');
+    const landing = req.path === '/' ? calendarLanding(req.query) : '';
+    return res.redirect(landing ? `/api/auth/login?${landing}` : '/api/auth/login');
+}
+
+// Keep deep links inside Calendar. Never accept a redirect URL from the browser.
+function calendarLanding(query) {
+    const values = new URLSearchParams();
+    for (const key of ['child_id', 'event']) {
+        if (validChildQuery(query[key])) values.set(key, query[key]);
+    }
+    if (typeof query.view === 'string' && /^[a-z-]{1,24}$/.test(query.view)) values.set('view', query.view);
+    if (query.audience === 'mine') values.set('audience', 'mine');
+    if (typeof query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(query.date)) values.set('date', query.date);
+    return values.toString();
 }
 
 export function validChildQuery(value) {
@@ -107,7 +120,9 @@ async function authLoginHandler(req, res) {
     const childId = req.query.child_id;
     if (childId !== undefined && !validChildQuery(childId)) return res.status(400).send('Некорректный идентификатор ребёнка');
     clearAuthCookies(req, res);
-    res.cookie(stateCookieName, childId ? `${state}.${childId}` : state, cookieOptions(req, { maxAge: 10 * 60 * 1_000 }));
+    const landing = calendarLanding(req.query);
+    const suffix = landing ? '.q' + Buffer.from(landing).toString('base64url') : '';
+    res.cookie(stateCookieName, state + suffix, cookieOptions(req, { maxAge: 10 * 60 * 1_000 }));
     const url = new URL(`${cfg.ssoBaseURL}/authorize`);
     url.searchParams.set('client_id', cfg.clientID);
     url.searchParams.set('redirect_uri', cfg.callbackURL);
@@ -122,8 +137,9 @@ async function authCallbackHandler(req, res) {
     const cfg = getAuthConfig();
     const code = String(req.query.code || '').trim();
     const state = String(req.query.state || '').trim();
-    const [storedState, childId, ...extra] = String(req.cookies?.[stateCookieName] || '').trim().split('.');
-    if (!code || !stateMatches(state, storedState) || extra.length || childId !== undefined && !validChildQuery(childId)) {
+    const [storedState, suffix, ...extra] = String(req.cookies?.[stateCookieName] || '').trim().split('.');
+    const hasQuery = /^q[A-Za-z0-9_-]{1,512}$/.test(suffix || '');
+    if (!code || !stateMatches(state, storedState) || extra.length || suffix !== undefined && !hasQuery && !validChildQuery(suffix)) {
         clearAuthCookies(req, res);
         return res.status(400).json({ error: 'state_mismatch' });
     }
@@ -133,7 +149,10 @@ async function authCallbackHandler(req, res) {
         clearAuthCookies(req, res);
         res.cookie(cfg.sessionCookieName, session, cookieOptions(req, { maxAge: cfg.sessionTTL }));
         res.clearCookie(stateCookieName, cookieOptions(req));
-        res.redirect(childId ? `/?child_id=${childId}` : '/');
+        const landing = hasQuery
+            ? calendarLanding(Object.fromEntries(new URLSearchParams(Buffer.from(suffix.slice(1), 'base64url').toString('utf8'))))
+            : calendarLanding({ child_id: suffix });
+        res.redirect(landing ? `/?${landing}` : '/');
     } catch (error) {
         clearAuthCookies(req, res);
         return res.status(401).json({ error: 'auth_failed', detail: error.message || 'unknown' });
@@ -223,8 +242,12 @@ export function resolveCalendarSessionActor(payload,identity) {
     const claimed=Array.isArray(payload.claimed_roles)?payload.claimed_roles:[Number(payload.role_id)];
     const grantedClaims=roles.filter(role=>claimed.includes(role));
     if (!grantedClaims.length) return null;
-    const roleId=roles.includes(Number(identity.type))?Number(identity.type):grantedClaims.sort((a,b)=>b-a)[0];
-    return {...identity,type:roleId,roles,permissions:calendarPermissions(roleId),raw_role_id:roleId};
+    const roleId = grantedClaims.includes(Number(identity.type)) ? Number(identity.type) : Math.max(...grantedClaims);
+    return {
+        ...identity, type: roleId, roles: grantedClaims,
+        role_name: roleId === Number(identity.type) && identity.role_name ? identity.role_name : roleLabel(roleId),
+        permissions: calendarPermissions(roleId), raw_role_id: roleId
+    };
 }
 
 export async function buildAuthorizedCalendarSession(token,cfg=getAuthConfig(),loader=null,tokens={}) {

@@ -158,6 +158,8 @@ app.use(async (req, res, next) => {
     res.locals.notifications = [];
     res.locals.unreadCount = 0;
     if (!req.authUser) return next();
+    res.set('Cache-Control', 'private, no-store');
+    if (req.path.startsWith('/api/')) return next();
     try {
         const [notifications] = await pool.query(
             'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 5',
@@ -185,7 +187,8 @@ function user(req) {
 }
 
 function pageError(res, status, message) {
-    return res.status(status).send(message);
+    if (res.req && wantsJSON(res.req)) return apiError(res, status, message);
+    return res.status(status).type('text').send(message);
 }
 
 function apiError(res, status, message) {
@@ -289,13 +292,17 @@ function workspaceRedirect(req, res, params = {}) {
     return response || res.redirect(303, workspaceURL(params));
 }
 
-function toSqlDateTime(value, field) {
+export function toSqlDateTime(value, field) {
     const raw = String(value || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
         throw new Error(`Некорректная дата: ${field}`);
     }
     const normalized = `${raw.replace('T', ' ')}${raw.length === 16 ? ':00' : ''}`;
-    if (Number.isNaN(new Date(normalized.replace(' ', 'T')).getTime())) throw new Error(`Некорректная дата: ${field}`);
+    const iso = normalized.replace(' ', 'T');
+    const parsed = new Date(iso + 'Z');
+    if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== iso || Number(iso.slice(0, 4)) < 1000) {
+        throw new Error(`Некорректная дата: ${field}`);
+    }
     return normalized;
 }
 
@@ -551,15 +558,42 @@ async function enrichEvents(events) {
     });
 }
 
-async function getEvent(eventId) {
+async function getEvent(eventId, assignedAdminId = null) {
+    const id = Number(eventId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const approvalColumn = assignedAdminId == null ? '' : `,
+           (SELECT ea.id FROM event_approvals ea
+             WHERE ea.event_id = e.id AND ea.user_id = ? AND ea.role_type = 'admin' AND ea.status = 'pending')
+            AS assigned_approval_id`;
     const [rows] = await pool.query(`
-        SELECT e.*, et.name AS type_name
+        SELECT e.*, et.name AS type_name${approvalColumn}
           FROM events e
           LEFT JOIN event_types et ON et.id = e.event_type_id
          WHERE e.id = ?
          LIMIT 1
-    `, [Number(eventId)]);
+    `, assignedAdminId == null ? [id] : [assignedAdminId, id]);
     return rows[0] || null;
+}
+
+const assignedPendingJoin = `
+    JOIN event_approvals a ON a.event_id = e.id
+    WHERE e.status = 'WAITING_ADMIN' AND a.user_id = ? AND a.role_type = 'admin' AND a.status = 'pending'`;
+
+async function assignedPendingCount(actor) {
+    if (actor.type !== 5 || !actor.permissions?.moderate_event) return 0;
+    const [[row]] = await pool.query(`SELECT COUNT(*) AS count FROM events e ${assignedPendingJoin}`, [actor.id]);
+    return Number(row?.count || 0);
+}
+
+async function getAssignedPendingEvents(actorId) {
+    const [rows] = await pool.query(`
+        SELECT e.*, et.name AS type_name, a.id AS assigned_approval_id,
+               (SELECT COUNT(*) FROM event_participants ep WHERE ep.event_id = e.id) AS participants_count
+          FROM events e LEFT JOIN event_types et ON et.id = e.event_type_id
+          ${assignedPendingJoin}
+         ORDER BY e.start_datetime ASC, e.id DESC
+    `, [actorId]);
+    return enrichEvents(rows.map(row => ({ ...row, can_approve_assigned: true })));
 }
 
 async function getEvents(where = '', params = []) {
@@ -577,19 +611,39 @@ async function getEvents(where = '', params = []) {
 export async function eventVisibleTo(event, actor, children = null) {
     if (actor.type === 5 || sameUserId(event.created_by, actor.id)) return true;
     if (Number(event.is_admin_event)) return false;
-    if (!visibleStatuses.has(event.status)) return false;
-    const targets = actor.type === 6 ? (children || await getChildrenForParent(actor.id)) : [actor];
-    return eventTargetsPeople(event, targets);
+    if (!visibleStatuses.has(event.status) || (event.status === 'CANCELED' && !Number(event.approved_by))) return false;
+    if (STAFF_ROLE_IDS.includes(actor.type) && eventHasResponsible(event, actor)) return true;
+    if (actor.type !== 6) return eventTargetsPeople(event, [actor]);
+    const family = children ?? await getChildrenForParent(actor.id);
+    return eventTargetsPeople(event, event.target_audience_type === 'specific_users' ? [actor, ...family] : family);
+}
+
+function eventHasResponsible(event, actor) {
+    return parseIdList(event.responsible_ids).some((id) => sameUserId(id, actor.id));
+}
+
+function canReviewEvent(event, actor) {
+    return event.status === 'COMPLETED' && (actor.type === 5 || sameUserId(event.created_by, actor.id)
+        || (STAFF_ROLE_IDS.includes(actor.type) && eventHasResponsible(event, actor)));
+}
+
+function eventForViewer(event, actor, { child = null, canApprove = false } = {}) {
+    const canSeeInvitees = !child && (canApprove || actor.type === 5 || sameUserId(event.created_by, actor.id));
+    if (event.target_audience_type !== 'specific_users' || canSeeInvitees) return event;
+    return { ...event, target_audience_id: null, audience_name: '' };
 }
 
 function eventTargetsPeople(event, targets) {
     if (event.target_audience_type === 'all') return true;
-    if (event.target_audience_type === 'specific_users') return eventAudienceIds(event).some((id) => targets.some((target) => target.id === id));
-    if (event.target_audience_type === 'class') return targets.some((target) => Number(target.kaf) === Number(event.target_audience_id));
+    if (event.target_audience_type === 'specific_users') return eventAudienceIds(event).some((id) => targets.some((target) => sameUserId(target.id, id)));
+    if (['class', 'department'].includes(event.target_audience_type)) return targets.some((target) => sameUserId(target.kaf, event.target_audience_id));
     if (event.target_audience_type === 'multiple_classes') return eventAudienceIds(event).some((id) => targets.some((target) => Number(target.kaf) === id));
-    if (event.target_audience_type === 'department') return targets.some((target) => Number(target.kaf) === Number(event.target_audience_id));
     if (event.target_audience_type === 'parallel') return targets.some((target) => parallelFromName(target.kaf_name) === String(event.target_audience_id));
     return false;
+}
+
+function hasParentRole(actor) {
+    return actor.type === 6 || actor.roles?.includes(6);
 }
 
 async function loadSelectedChild(req, res, next) {
@@ -598,7 +652,7 @@ async function loadSelectedChild(req, res, next) {
     res.set('Cache-Control', 'private, no-store');
     if (!validChildQuery(value)) return res.status(400).send('Некорректный идентификатор ребёнка');
     const actor = user(req);
-    const children = actor.type === 6 || actor.roles?.includes(6) ? await getChildrenForParent(actor.id) : [];
+    const children = hasParentRole(actor) ? await getChildrenForParent(actor.id) : [];
     req.calendarChild = children.find(child => child.id === Number(value));
     if (!req.calendarChild) return res.status(403).send('Нет доступа к календарю этого ребёнка');
     return next();
@@ -631,7 +685,7 @@ async function visibleEventsFor(actor, { includeArchived = false, children = nul
     const family = children ?? (actor.type === 6 ? await getChildrenForParent(actor.id) : null);
     const filtered = [];
     for (const event of events) {
-        if (!includeArchived && ['REJECTED', 'CANCELED', 'COMPLETED'].includes(event.status) && actor.type !== 5 && !sameUserId(event.created_by, actor.id)) continue;
+        if (!includeArchived && archivedEventStatuses.has(event.status) && actor.type !== 5 && !sameUserId(event.created_by, actor.id)) continue;
         if (await eventVisibleTo(event, actor, family)) filtered.push(event);
     }
     return filtered;
@@ -643,10 +697,6 @@ function normalizedEventStatus(value) {
     const status = String(value || 'all').toUpperCase();
     if (status === 'WAITING') return 'WAITING_ADMIN';
     return ['APPROVED', 'WAITING_ADMIN', 'REJECTED', 'CANCELED', 'COMPLETED', 'DRAFT', 'all'].includes(status) ? status : 'all';
-}
-
-export function shouldPublishAfterApproval(pendingApprovals) {
-    return Number(pendingApprovals) === 0;
 }
 
 async function participantsByEvent(eventIds) {
@@ -663,11 +713,19 @@ async function participantsByEvent(eventIds) {
 export async function workspaceEventsFor(actor, query = {}, child = null) {
     const view = normalizeWorkspaceView(query.view || query.scope || 'calendar', actor);
     const scope = child ? 'selected-child' : workspaceScopeForView(view);
-    const needsArchive = ['archive', 'reviews'].includes(scope) || ['REJECTED', 'CANCELED', 'COMPLETED'].includes(normalizedEventStatus(query.status));
+    const status = normalizedEventStatus(query.status);
+    const needsArchive = ['archive', 'reviews'].includes(scope) || archivedEventStatuses.has(status);
     const personalOnly = query.audience === 'mine' && (scope === 'all' || scope === 'selected-child');
-    const children = !child && personalOnly && (actor.type === 6 || actor.roles?.includes(6))
+    const children = !child && (actor.type === 6 || personalOnly && hasParentRole(actor))
         ? await getChildrenForParent(actor.id) : null;
-    let events = child ? await selectedChildEvents(child, { personalOnly }) : await visibleEventsFor(actor, { includeArchived: needsArchive, children });
+    let events;
+    if (scope === 'moderation') {
+        events = actor.type === 5 ? await getAssignedPendingEvents(actor.id) : [];
+    } else if (child) {
+        events = await selectedChildEvents(child, { personalOnly });
+    } else {
+        events = await visibleEventsFor(actor, { includeArchived: needsArchive, children });
+    }
 
     if (!child && personalOnly && events.length) {
         const people = [actor, ...(children || [])];
@@ -675,41 +733,34 @@ export async function workspaceEventsFor(actor, query = {}, child = null) {
         events = events.filter((event) => isPersonalEvent(event, people, registered));
     }
 
-    if (scope === 'moderation') {
-        events = actor.type === 5 ? (await getEvents("WHERE e.status = 'WAITING_ADMIN'")) : [];
-    } else if (scope === 'archive') {
+    if (scope === 'archive') {
         events = events.filter((event) => archivedEventStatuses.has(event.status));
     } else if (scope === 'reviews') {
         events = events.filter((event) => event.review_text);
     } else if (scope === 'mine') {
-        const participants = await participantsByEvent(events.map((event) => event.id));
-        if (actor.type === 1) {
-            events = events.filter((event) => sameUserId(event.created_by, actor.id) || (participants.get(Number(event.id)) || []).some((id) => sameUserId(id, actor.id)));
-        } else if (actor.type === 6) {
-            const children = await getChildrenForParent(actor.id);
-            const childIds = new Set(children.map((child) => Number(child.id)));
-            events = events.filter((event) => (participants.get(Number(event.id)) || []).some((id) => childIds.has(Number(id))));
+        if ([1, 6].includes(actor.type)) {
+            const registered = await registeredEventIds(actor.type === 6 ? children : [actor]);
+            events = events.filter((event) => registered.has(Number(event.id)) || (actor.type === 1 && sameUserId(event.created_by, actor.id)));
         } else {
             events = events.filter((event) => sameUserId(event.created_by, actor.id));
         }
     } else if (scope === 'children') {
         if (actor.type !== 6) return [];
-        const children = await getChildrenForParent(actor.id);
-        const childById = new Map(children.map((child) => [Number(child.id), child]));
         const participants = await participantsByEvent(events.map((event) => event.id));
         events = events.map((event) => {
-            const participant = (participants.get(Number(event.id)) || []).find((id) => childById.has(Number(id)));
-            return { ...event, child_name: participant ? childById.get(Number(participant)).name : null };
+            const registered = participants.get(Number(event.id)) || [];
+            const names = children.filter((person) => registered.includes(person.id)
+                || (event.target_audience_type !== 'all' && eventTargetsPeople(event, [person]))).map((person) => person.name);
+            return { ...event, child_name: names.join(', ') || null };
         });
     }
 
-    const status = normalizedEventStatus(query.status);
     const typeId = Number(query.type);
     const search = String(query.search || '').trim().toLocaleLowerCase('ru-RU');
     const from = /^\d{4}-\d{2}-\d{2}$/.test(String(query.from || '')) ? `${query.from}T00:00:00` : null;
     const to = /^\d{4}-\d{2}-\d{2}$/.test(String(query.to || '')) ? `${query.to}T23:59:59` : null;
     const includeOverlaps = query.range === 'overlap';
-    const filtered = events.filter((event) => {
+    const filtered = events.map((event) => eventForViewer(event, actor, { child })).filter((event) => {
         if (status !== 'all' && event.status !== status) return false;
         if (Number.isSafeInteger(typeId) && typeId > 0 && Number(event.event_type_id) !== typeId) return false;
         const start = eventWallTime(event.start_datetime);
@@ -730,8 +781,10 @@ export async function workspaceEventsFor(actor, query = {}, child = null) {
 
 export async function workspaceEventPageFor(actor, query = {}, child = null) {
     const items = await workspaceEventsFor(actor, query, child);
-    const pageSize = Math.min(Math.max(Number(query.page_size) || 24, 1), 100);
-    const page = Math.max(Number(query.page) || 1, 1);
+    const requestedSize = Number(query.page_size);
+    const requestedPage = Number(query.page);
+    const pageSize = Number.isSafeInteger(requestedSize) && requestedSize > 0 ? Math.min(requestedSize, 100) : 24;
+    const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
     const start = (page - 1) * pageSize;
     const counts = items.reduce((result, event) => {
         result.all += 1;
@@ -784,8 +837,8 @@ export function nextGoogleSyncAt(intervalMinutes, dailyTime = null, now = new Da
     return moscowSqlDateTime(candidate);
 }
 
-function googleEventDateTime(value) {
-    const normalized = String(value || '').replace(' ', 'T');
+export function googleEventDateTime(value) {
+    const normalized = eventWallTime(value);
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(normalized)) throw new Error('Некорректное время события для Google Calendar');
     return `${normalized}+03:00`;
 }
@@ -1070,7 +1123,7 @@ async function syncGoogleCalendarConnection(connectionId, triggerType = 'schedul
                 summary.skipped += 1;
                 continue;
             }
-            let googleEventId = link?.google_event_id;
+            let googleEventId = link?.state === 'orphaned' ? null : link?.google_event_id;
             try {
                 if (googleEventId) {
                     await calendar.events.patch({ calendarId: connection.calendar_id, eventId: googleEventId, requestBody: payload });
@@ -1092,7 +1145,7 @@ async function syncGoogleCalendarConnection(connectionId, triggerType = 'schedul
             await upsertGoogleEventLink(id, event.id, googleEventId, payloadHash, 'synced');
         }
 
-        const staleLinks = links.filter((link) => !candidateIds.has(Number(link.event_id)) && link.state !== 'canceled');
+        const staleLinks = links.filter((link) => !candidateIds.has(Number(link.event_id)) && !['canceled', 'orphaned'].includes(link.state));
         if (staleLinks.length) {
             const [events] = await pool.query(`
                 SELECT * FROM events WHERE id IN (${staleLinks.map(() => '?').join(',')})
@@ -1100,18 +1153,18 @@ async function syncGoogleCalendarConnection(connectionId, triggerType = 'schedul
             const eventsById = new Map(events.map((event) => [Number(event.id), event]));
             for (const link of staleLinks) {
                 const event = eventsById.get(Number(link.event_id));
-                if (!event || event.status === 'COMPLETED' || String(event.end_datetime) < now) continue;
+                if (!event || event.status === 'COMPLETED' || eventWallTime(event.end_datetime) < now.replace(' ', 'T')) continue;
                 if (await markGoogleEventCanceled(calendar, connection, link, event)) summary.canceled += 1;
             }
         }
 
-        const nextSync = nextGoogleSyncAt(connection.sync_interval_minutes, connection.daily_sync_time);
+        const nextSync = nextGoogleSyncAt(connection.sync_interval_minutes, connection.daily_sync_time?.slice(0, 5));
         await pool.query(`
             UPDATE google_calendar_connections
                SET status = 'active', next_sync_at = ?, sync_lock_until = NULL,
                    last_sync_at = ?, last_error_code = NULL, last_error_message = NULL, retry_count = 0
-             WHERE id = ?
-        `, [nextSync, moscowSqlDateTime(), id]);
+             WHERE id = ? AND status = 'active' AND sync_lock_until = ?
+        `, [nextSync, moscowSqlDateTime(), id, lockUntil]);
         await pool.query(`
             UPDATE google_calendar_sync_runs
                SET status = 'success', finished_at = ?, created_count = ?, updated_count = ?, canceled_count = ?, skipped_count = ?
@@ -1128,14 +1181,15 @@ async function syncGoogleCalendarConnection(connectionId, triggerType = 'schedul
             UPDATE google_calendar_connections
                SET status = ?, sync_lock_until = NULL, next_sync_at = ?, retry_count = ?,
                    last_error_code = ?, last_error_message = ?
-             WHERE id = ?
-        `, [status, detail.retryable ? nextSync : null, retryCount, String(detail.status || 'google_error').slice(0, 64), detail.message, id]);
+             WHERE id = ? AND status = 'active' AND sync_lock_until = ?
+        `, [status, detail.retryable ? nextSync : null, retryCount, String(detail.status || 'google_error').slice(0, 64), detail.message, id, lockUntil]);
         if (runId) await pool.query(`
             UPDATE google_calendar_sync_runs
                SET status = ?, finished_at = ?, created_count = ?, updated_count = ?, canceled_count = ?, skipped_count = ?, error_code = ?, error_message = ?
              WHERE id = ?
         `, [summary.created || summary.updated || summary.canceled ? 'partial' : 'failed', moscowSqlDateTime(), summary.created, summary.updated, summary.canceled, summary.skipped, String(detail.status || 'google_error').slice(0, 64), detail.message, runId]);
         mlog('[ERROR]', 'Синхронизация Google Calendar', detail.message);
+        if (triggerType === 'manual') return { failed: true, message: detail.message };
         return null;
     } finally {
         googleSyncInFlight.delete(id);
@@ -1199,8 +1253,13 @@ async function createNotification(userId, eventId, type, message) {
 }
 
 async function notifyAdmins(eventId, type, message, exceptId = null) {
-    const admins = await getCalendarAdmins();
-    await Promise.all(admins.filter((admin) => admin.id !== exceptId).map((admin) => createNotification(admin.id, eventId, type, message)));
+    try {
+        const excluded = new Set([exceptId].flat().map(Number));
+        const admins = await getCalendarAdmins();
+        await Promise.all(admins.filter((admin) => !excluded.has(admin.id)).map((admin) => createNotification(admin.id, eventId, type, message)));
+    } catch (error) {
+        mlog('[ERROR]', 'Уведомление администраторов', error.code || 'directory_unavailable');
+    }
 }
 
 async function formData() {
@@ -1232,7 +1291,7 @@ async function normalizeEventInput(body, validationContext = null) {
     }
     const start = toSqlDateTime(body.start_datetime, 'начала');
     const end = toSqlDateTime(body.end_datetime, 'окончания');
-    if (new Date(start.replace(' ', 'T')) >= new Date(end.replace(' ', 'T'))) throw new Error('Дата начала должна быть раньше даты окончания');
+    if (start >= end) throw new Error('Дата начала должна быть раньше даты окончания');
     const audienceType = String(body.target_audience_type || '');
     if (!audienceTypes.has(audienceType)) throw new Error('Некорректная аудитория мероприятия');
     const rawAudience = audienceType === 'specific_users' || audienceType === 'multiple_classes' ? body.target_audience_ids : body.target_audience_id;
@@ -1262,6 +1321,7 @@ async function normalizeEventInput(body, validationContext = null) {
         audienceId = ids.join(',');
     }
     const responsibleIds = parseIdList(body.responsible_ids);
+    if (audienceId?.length > 255 || responsibleIds.join(',').length > 255) throw new Error('Список участников или ответственных слишком длинный. Сократите список или выберите группу.');
     if (!responsibleIds.length) throw new Error('Выберите хотя бы одного ответственного');
     if (validationContext?.staffUserIds) {
         if (!responsibleIds.every((id) => validationContext.staffUserIds.has(id))) throw new Error('Выбранный пользователь недоступен в SSO');
@@ -1510,9 +1570,11 @@ async function prepareYearPlanTitleNormalization(actor) {
 
 async function autoCompleteEvents() {
     try {
-        const [events] = await pool.query("SELECT id, title, created_by FROM events WHERE status = 'APPROVED' AND end_datetime < NOW()");
+        const now = moscowSqlDateTime();
+        const [events] = await pool.query("SELECT id, title, created_by FROM events WHERE status = 'APPROVED' AND end_datetime <= ?", [now]);
         for (const event of events) {
-            await pool.query("UPDATE events SET status = 'COMPLETED' WHERE id = ? AND status = 'APPROVED'", [event.id]);
+            const [update] = await pool.query("UPDATE events SET status = 'COMPLETED' WHERE id = ? AND status = 'APPROVED' AND end_datetime <= ?", [event.id, now]);
+            if (update.affectedRows !== 1) continue;
             await createNotification(event.created_by, event.id, 'completed', `Мероприятие «${event.title}» автоматически завершено.`);
             const [participants] = await pool.query('SELECT user_id FROM event_participants WHERE event_id = ?', [event.id]);
             await Promise.all(participants.filter((item) => item.user_id !== event.created_by).map((item) => createNotification(item.user_id, event.id, 'completed', `Мероприятие «${event.title}» завершено.`)));
@@ -1522,21 +1584,34 @@ async function autoCompleteEvents() {
     }
 }
 
-async function sendEventReminders() {
+export async function sendEventReminders() {
     try {
+        const now = moscowSqlDateTime();
         const [events] = await pool.query(`
             SELECT id, title, start_datetime, created_by FROM events
              WHERE status = 'APPROVED'
-               AND start_datetime > NOW()
-               AND start_datetime <= DATE_ADD(NOW(), INTERVAL 1 HOUR)
-        `);
+               AND start_datetime > ?
+               AND start_datetime <= DATE_ADD(?, INTERVAL 1 HOUR)
+        `, [now, now]);
         for (const event of events) {
-            const [participants] = await pool.query('SELECT user_id FROM event_participants WHERE event_id = ?', [event.id]);
-            const recipients = new Set([event.created_by, ...participants.map((item) => item.user_id)]);
-            for (const recipient of recipients) {
-                const [existing] = await pool.query("SELECT id FROM notifications WHERE event_id = ? AND user_id = ? AND type = 'reminder'", [event.id, recipient]);
-                if (!existing.length) await createNotification(recipient, event.id, 'reminder', `Напоминание: мероприятие «${event.title}» начнётся в ${event.start_datetime}.`);
-            }
+            const db = await pool.getConnection();
+            try {
+                await db.beginTransaction();
+                const [[active]] = await db.query("SELECT id FROM events WHERE id = ? AND status = 'APPROVED' AND start_datetime > ? FOR UPDATE", [event.id, moscowSqlDateTime()]);
+                if (active) {
+                    const [participants] = await db.query('SELECT user_id FROM event_participants WHERE event_id = ?', [event.id]);
+                    const recipients = new Set([event.created_by, ...participants.map(row => row.user_id)]);
+                    const [existing] = await db.query("SELECT user_id FROM notifications WHERE event_id = ? AND type = 'reminder'", [event.id]);
+                    for (const row of existing) recipients.delete(row.user_id);
+                    const message = `Напоминание: мероприятие «${event.title}» начнётся в ${eventWallTime(event.start_datetime).slice(11, 16)} по Москве.`;
+                    if (recipients.size) await db.query('INSERT INTO notifications (user_id,event_id,type,message) VALUES ?',
+                        [[...recipients].map(id => [id, event.id, 'reminder', message])]);
+                }
+                await db.commit();
+            } catch (error) {
+                await db.rollback();
+                throw error;
+            } finally { db.release(); }
         }
     } catch (error) {
         mlog('[ERROR]', 'Напоминания о мероприятиях', error.code || error.message);
@@ -1566,13 +1641,10 @@ app.get('/terms', (_req, res) => {
 app.get('/', requirePageAuth, loadSelectedChild, async (req, res) => {
     try {
         const actor = user(req);
-        const [[types], [pendingRows]] = await Promise.all([
+        const [[types], pendingCount] = await Promise.all([
             pool.query('SELECT * FROM event_types ORDER BY name'),
-            actor.permissions?.moderate_event
-                ? pool.query("SELECT COUNT(*) AS count FROM events WHERE status = 'WAITING_ADMIN'")
-                : Promise.resolve([[{ count: 0 }]])
+            req.calendarChild ? 0 : assignedPendingCount(actor)
         ]);
-        const pendingCount = Number(pendingRows[0]?.count || 0);
         const view = req.calendarChild ? 'children' : workspaceViewFromQuery(req.query, actor, pendingCount);
         const navigation = workspaceNavigation(actor, { pendingCount, unreadCount: res.locals.unreadCount });
         const mobileNavigation = [
@@ -1642,8 +1714,9 @@ app.get('/integrations/google-calendar/callback', requirePageAuth, async (req, r
              ORDER BY id DESC LIMIT 1
         `, [user(req).id, identity.subject]);
         let connection = sameAccountRows[0] || null;
+        let managedCalendar;
         if (connection) {
-            let managedCalendar = { id: connection.calendar_id, summary: connection.calendar_name };
+            managedCalendar = { id: connection.calendar_id, summary: connection.calendar_name };
             try {
                 const { data } = await googleCalendarClient(tokens.refresh_token).calendars.get({ calendarId: connection.calendar_id });
                 if (data?.id) managedCalendar = { id: data.id, summary: data.summary || connection.calendar_name };
@@ -1651,54 +1724,66 @@ app.get('/integrations/google-calendar/callback', requirePageAuth, async (req, r
                 if (Number(error?.code || error?.response?.status) !== 404) throw error;
                 managedCalendar = await createManagedCalendar(tokens.refresh_token);
             }
-            await pool.query(`
-                UPDATE google_calendar_connections
-                   SET google_email = ?, calendar_id = ?, calendar_name = ?, token_key_version = ?, refresh_token_ciphertext = ?, refresh_token_iv = ?, refresh_token_tag = ?,
-                       status = 'active', sync_requested_at = ?, next_sync_at = ?, sync_lock_until = NULL,
-                       last_error_code = NULL, last_error_message = NULL, retry_count = 0
-                 WHERE id = ?
-            `, [identity.email, managedCalendar.id, managedCalendar.summary, encrypted.token_key_version, encrypted.refresh_token_ciphertext, encrypted.refresh_token_iv, encrypted.refresh_token_tag,
-                moscowSqlDateTime(), moscowSqlDateTime(), connection.id]);
-            connection = { ...connection, status: 'active' };
         } else {
-            const [oldConnections] = await pool.query(`
-                SELECT * FROM google_calendar_connections
-                 WHERE user_id = ? AND status IN ('active', 'paused', 'reauth_required', 'error')
-            `, [user(req).id]);
-            const calendar = await createManagedCalendar(tokens.refresh_token);
-            const db = await pool.getConnection();
-            try {
-                await db.beginTransaction();
+            managedCalendar = await createManagedCalendar(tokens.refresh_token);
+        }
+        // Switching back to a previously linked account must also retire the current account.
+        const db = await pool.getConnection();
+        let retired;
+        try {
+            await db.beginTransaction();
+            const [existing] = await db.query(
+                "SELECT * FROM google_calendar_connections WHERE user_id = ? AND status <> 'disconnected' FOR UPDATE",
+                [user(req).id]
+            );
+            retired = existing.filter(row => row.id !== connection?.id);
+            if (retired.length) {
                 await db.query(`
                     UPDATE google_calendar_connections
                        SET status = 'disconnected', refresh_token_ciphertext = NULL, refresh_token_iv = NULL, refresh_token_tag = NULL,
                            token_key_version = NULL, sync_requested_at = NULL, next_sync_at = NULL, sync_lock_until = NULL
-                     WHERE user_id = ? AND status IN ('active', 'paused', 'reauth_required', 'error')
-                `, [user(req).id]);
+                     WHERE user_id = ? AND id IN (?)
+                `, [user(req).id, retired.map(row => row.id)]);
+            }
+            if (connection) {
+                await db.query(`
+                    UPDATE google_calendar_connections
+                       SET google_email = ?, calendar_id = ?, calendar_name = ?, token_key_version = ?, refresh_token_ciphertext = ?, refresh_token_iv = ?, refresh_token_tag = ?,
+                           status = 'active', sync_requested_at = ?, next_sync_at = ?, sync_lock_until = NULL,
+                           last_error_code = NULL, last_error_message = NULL, retry_count = 0
+                     WHERE id = ?
+                `, [identity.email, managedCalendar.id, managedCalendar.summary, encrypted.token_key_version, encrypted.refresh_token_ciphertext, encrypted.refresh_token_iv, encrypted.refresh_token_tag,
+                    moscowSqlDateTime(), moscowSqlDateTime(), connection.id]);
+                if (managedCalendar.id !== connection.calendar_id) {
+                    await db.query("UPDATE google_calendar_event_links SET state = 'orphaned' WHERE connection_id = ?", [connection.id]);
+                }
+            } else {
                 const [created] = await db.query(`
                     INSERT INTO google_calendar_connections (
                         user_id, google_subject, google_email, calendar_id, calendar_name,
                         token_key_version, refresh_token_ciphertext, refresh_token_iv, refresh_token_tag,
                         status, sync_interval_minutes, time_zone, sync_requested_at, next_sync_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'Europe/Moscow', ?, ?)
-                `, [user(req).id, identity.subject, identity.email, calendar.id, calendar.summary,
+                `, [user(req).id, identity.subject, identity.email, managedCalendar.id, managedCalendar.summary,
                     encrypted.token_key_version, encrypted.refresh_token_ciphertext, encrypted.refresh_token_iv, encrypted.refresh_token_tag,
                     getGoogleCalendarConfig().defaultIntervalMinutes, moscowSqlDateTime(), moscowSqlDateTime()]);
-                await db.commit();
                 connection = { id: created.insertId };
-            } catch (error) {
-                await db.rollback();
-                throw error;
-            } finally { db.release(); }
-            for (const oldConnection of oldConnections) {
-                try {
-                    if (oldConnection.refresh_token_ciphertext) await revokeGoogleRefreshToken(decryptGoogleRefreshToken(oldConnection));
-                } catch (error) {
-                    mlog('[ERROR]', 'Отзыв предыдущего Google подключения', googleErrorDetails(error).message);
+            }
+            await db.commit();
+        } catch (error) {
+            await db.rollback();
+            throw error;
+        } finally { db.release(); }
+        for (const oldConnection of retired) {
+            try {
+                if (oldConnection.google_subject !== identity.subject && oldConnection.refresh_token_ciphertext) {
+                    await revokeGoogleRefreshToken(decryptGoogleRefreshToken(oldConnection));
                 }
+            } catch (error) {
+                mlog('[ERROR]', 'Отзыв предыдущего Google подключения', googleErrorDetails(error).message);
             }
         }
-        void syncGoogleCalendarConnection(connection.id, 'reconnect');
+        void syncGoogleCalendarConnection(connection.id, 'reconnect').catch(error => mlog('[ERROR]', 'Запуск Google Calendar', error.code || error.name));
         res.redirect('/?view=google-calendar&connected=1');
     } catch (error) {
         mlog('[ERROR]', 'OAuth callback Google Calendar', googleErrorDetails(error).message);
@@ -1753,6 +1838,10 @@ app.post('/api/events/import/year-plan/commit', requireApiAuth, requirePermissio
         const prepared = await prepareYearPlanImport(req.body?.csv, req.body?.fileName, user(req));
         connection = await pool.getConnection();
         await connection.beginTransaction();
+        // Serialize concurrent imports of this plan before the first snapshot read.
+        await connection.query('SELECT id FROM event_types WHERE name = ? FOR UPDATE', [YEAR_PLAN_IMPORT.defaultEventType]);
+        const [duplicate] = await connection.query('SELECT id FROM events WHERE description LIKE ? LIMIT 1', [`${prepared.marker}%`]);
+        if (duplicate.length) throw importError('Этот CSV-снимок уже был импортирован.', 409);
         const manifestRecords = [];
         for (const record of prepared.records) {
             const eventId = await insertEventAwaitingApproval(connection, { ...record.input, isAdminEvent: 0 }, user(req).id, prepared.admins);
@@ -1879,15 +1968,16 @@ app.post('/events/create', requirePageAuth, requirePermission('create_event'), a
     try {
         const input = await normalizeEventInput(req.body);
         const admins = await getCalendarAdmins();
+        let eventId;
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
-            const eventId = await insertEventAwaitingApproval(connection, { ...input, isAdminEvent: user(req).type === 5 ? input.isAdminEvent : 0 }, user(req).id, admins);
+            eventId = await insertEventAwaitingApproval(connection, { ...input, isAdminEvent: user(req).type === 5 ? input.isAdminEvent : 0 }, user(req).id, admins);
             await connection.commit();
-            await notifyAdmins(eventId, 'new_event', `Новое мероприятие «${input.title}» ожидает утверждения администраторами.`);
-            workspaceRedirect(req, res, { event: eventId, scope: 'mine' });
         } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
-    } catch (error) { mlog('[ERROR]', 'Создание мероприятия', error.message); pageError(res, 400, error.message || 'Ошибка сервера'); }
+        await notifyAdmins(eventId, 'new_event', `Новое мероприятие «${input.title}» ожидает решения одного из администраторов.`);
+        workspaceRedirect(req, res, { event: eventId, scope: 'mine' });
+    } catch (error) { mlog('[ERROR]', 'Создание мероприятия', error.code || error.name); pageError(res, 400, error.code ? 'Не удалось создать мероприятие.' : error.message); }
 });
 
 async function renderEventForm(req, res, view, title) {
@@ -1910,6 +2000,7 @@ app.get('/events/edit/:id', requirePageAuth, requirePermission('create_event'), 
     try {
         const event = await getEvent(req.params.id);
         if (!event || (!sameUserId(event.created_by, user(req).id) && user(req).type !== 5)) return pageError(res, 404, 'Мероприятие не найдено или доступ запрещён');
+        if (!editableStatuses.has(event.status)) return pageError(res, 409, 'Мероприятие больше нельзя редактировать.');
         workspaceRedirect(req, res, { event: event.id, compose: 'edit' });
     } catch (error) { pageError(res, 500, 'Ошибка загрузки мероприятия'); }
 });
@@ -1924,13 +2015,14 @@ app.post('/events/edit/:id', requirePageAuth, requirePermission('create_event'),
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
-            await connection.query(`UPDATE events SET title=?, description=?, event_type_id=?, department_id=?, subject_id=?, start_datetime=?, end_datetime=?, location=?, level=?, target_audience_type=?, target_audience_id=?, is_admin_event=?, is_registration_enabled=?, reward_type=?, reward_places=?, responsible_ids=?, status='WAITING_ADMIN', approved_by=NULL, rejection_reason=NULL, rejected_by=NULL, rejected_at=NULL WHERE id=?`, [input.title, input.description, input.eventTypeId, input.departmentId, input.subjectId, input.start, input.end, input.location, input.level, input.audienceType, input.audienceId, user(req).type === 5 ? input.isAdminEvent : 0, input.registrationEnabled, input.rewardType, input.rewardPlaces, input.responsibleIds, event.id]);
+            const [update] = await connection.query(`UPDATE events SET title=?, description=?, event_type_id=?, department_id=?, subject_id=?, start_datetime=?, end_datetime=?, location=?, level=?, target_audience_type=?, target_audience_id=?, is_admin_event=?, is_registration_enabled=?, reward_type=?, reward_places=?, responsible_ids=?, status='WAITING_ADMIN', approved_by=NULL, rejection_reason=NULL, rejected_by=NULL, rejected_at=NULL WHERE id=? AND status=? AND created_by=?`, [input.title, input.description, input.eventTypeId, input.departmentId, input.subjectId, input.start, input.end, input.location, input.level, input.audienceType, input.audienceId, user(req).type === 5 ? input.isAdminEvent : Number(event.is_admin_event), input.registrationEnabled, input.rewardType, input.rewardPlaces, input.responsibleIds, event.id, event.status, event.created_by]);
+            if (update.affectedRows !== 1) throw Object.assign(new Error('Статус мероприятия изменился. Обновите карточку.'), { status: 409 });
             await resetApprovals(connection, event.id, admins);
             await connection.commit();
-            await notifyAdmins(event.id, 'edited', `Мероприятие «${input.title}» изменено и снова ожидает утверждения.`);
-            workspaceRedirect(req, res, { event: event.id, scope: 'mine' });
         } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
-    } catch (error) { mlog('[ERROR]', 'Редактирование мероприятия', error.message); pageError(res, 400, error.message || 'Ошибка сервера'); }
+        await notifyAdmins(event.id, 'edited', `Мероприятие «${input.title}» изменено и снова ожидает утверждения.`);
+        workspaceRedirect(req, res, { event: event.id, scope: sameUserId(event.created_by, user(req).id) ? 'mine' : 'moderation' });
+    } catch (error) { mlog('[ERROR]', 'Редактирование мероприятия', error.code || error.name); pageError(res, error.status || 400, error.code ? 'Не удалось сохранить мероприятие.' : error.message); }
 });
 
 app.get('/my-events', requirePageAuth, async (req, res) => {
@@ -1947,7 +2039,13 @@ app.get('/events/moderation', requirePageAuth, requirePermission('moderate_event
 
 async function approvalsForEvents(eventIds) {
     if (!eventIds.length) return new Map();
-    const [rows] = await pool.query(`SELECT event_id, user_id, role_type, status, comment, updated_at FROM event_approvals WHERE event_id IN (${eventIds.map(() => '?').join(',')}) ORDER BY order_index, id`, eventIds);
+    const [rows] = await pool.query(`
+        SELECT a.event_id, a.user_id, a.role_type, a.comment, a.updated_at,
+               CASE WHEN a.status = 'pending' AND e.status <> 'WAITING_ADMIN' THEN 'not_required'
+                    ELSE a.status END AS status
+          FROM event_approvals a JOIN events e ON e.id = a.event_id
+         WHERE a.event_id IN (${eventIds.map(() => '?').join(',')})
+         ORDER BY a.order_index, a.id`, eventIds);
     const people = userNameMap(await getActiveUsersByIds(rows.map((row) => row.user_id)));
     const result = new Map();
     for (const row of rows) {
@@ -2014,87 +2112,81 @@ app.get('/events/moderation/result/:id', requirePageAuth, requirePermission('mod
     } catch (error) { pageError(res, 500, 'Не удалось получить результат модерации'); }
 });
 
-async function requireAssignedEventApproval(req,res,next) {
-    try {
-        const access=await mainportalEventAccess(pool,ssoPool,Number(user(req).id),await getEvent(req.params.id),Number(process.env.SSO_SERVICE_ID));
-        if (!access.approve) return pageError(res,403,'Нет назначенного согласования');
-        return next();
-    } catch { return pageError(res,503,'Не удалось проверить доступ'); }
+function moderationError(status, message) {
+    return Object.assign(new Error(message), { status });
 }
 
-app.post('/events/admin-approve/:id', requirePageAuth, requireAssignedEventApproval, async (req, res) => {
-    const eventId = Number(req.params.id);
+export async function decideEventModeration(db, actor, eventId, approvalId, decision, reason) {
+    if (actor?.type !== 5 && !actor?.roles?.includes(5)) {
+        throw moderationError(403, 'Согласовать мероприятие может только администратор Calendar.');
+    }
+    if (!Number.isSafeInteger(eventId) || eventId < 1) throw moderationError(400, 'Некорректное мероприятие.');
+    if (!Number.isSafeInteger(approvalId) || approvalId < 1) {
+        throw moderationError(409, 'Обновите карточку мероприятия перед согласованием.');
+    }
+    const approving = decision === 'approved';
+    if (!approving && decision !== 'rejected') throw moderationError(400, 'Некорректное решение.');
+    const finalStatus = approving ? 'APPROVED' : 'REJECTED';
+    const connection = await db.getConnection();
     try {
-        const connection = await pool.getConnection();
-        let event;
-        let publishedNow = false;
-        try {
-            await connection.beginTransaction();
-            const [events] = await connection.query('SELECT id, title, created_by, status FROM events WHERE id = ? FOR UPDATE', [eventId]);
-            event = events[0];
-            if (!event) throw new Error('Мероприятие не найдено');
-            if (event.status === 'WAITING_ADMIN') {
-                const [approvals] = await connection.query("SELECT id, status FROM event_approvals WHERE event_id = ? AND user_id = ? AND role_type = 'admin' FOR UPDATE", [eventId, user(req).id]);
-                let approval = approvals[0];
-                if (!approval) {
-                    const [result] = await connection.query("INSERT INTO event_approvals (event_id, user_id, role_type, status, order_index) VALUES (?, ?, 'admin', 'approved', 0)", [eventId, user(req).id]);
-                    approval = { id: result.insertId, status: 'approved' };
-                } else if (!['pending', 'approved'].includes(approval.status)) {
-                    throw new Error('У вас нет права утвердить мероприятие');
-                }
-                if (approval.status === 'pending') {
-                    await connection.query("UPDATE event_approvals SET status = 'approved' WHERE id = ?", [approval.id]);
-                }
-                const [pending] = await connection.query("SELECT COUNT(*) AS count FROM event_approvals WHERE event_id = ? AND role_type = 'admin' AND status = 'pending'", [eventId]);
-                if (shouldPublishAfterApproval(pending[0]?.count)) {
-                    const [update] = await connection.query("UPDATE events SET status = 'APPROVED', approved_by = ? WHERE id = ? AND status = 'WAITING_ADMIN'", [user(req).id, eventId]);
-                    publishedNow = update.affectedRows === 1;
-                }
-            }
+        await connection.beginTransaction();
+        const [[event]] = await connection.query('SELECT id, title, created_by, status FROM events WHERE id = ? FOR UPDATE', [eventId]);
+        if (!event) throw moderationError(404, 'Мероприятие не найдено.');
+        const [[assignment]] = await connection.query(
+            "SELECT id, status FROM event_approvals WHERE event_id = ? AND user_id = ? AND role_type = 'admin' FOR UPDATE",
+            [eventId, actor.id]
+        );
+        if (!assignment) throw moderationError(403, 'Вам не назначено согласование этого мероприятия.');
+        if (assignment.id !== approvalId) throw moderationError(409, 'Мероприятие изменилось. Обновите карточку.');
+        if (event.status === finalStatus && assignment.status === decision) {
             await connection.commit();
-        } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
-        if (publishedNow) {
-            await createNotification(event.created_by, eventId, 'approved', `Мероприятие «${event.title}» утверждено и опубликовано.`);
-            await notifyAdmins(eventId, 'approved', `Мероприятие «${event.title}» утверждено и опубликовано.`, user(req).id);
-            await requestGoogleCalendarSyncForEventChange();
+            return { event, changed: false };
         }
-        workspaceRedirect(req, res, { event: eventId, scope: publishedNow ? 'all' : 'moderation' });
-    } catch (error) { pageError(res, 400, error.message || 'Ошибка сервера'); }
-});
+        if (event.status !== 'WAITING_ADMIN' || assignment.status !== 'pending') {
+            throw moderationError(409, 'По мероприятию уже принято решение. Обновите карточку.');
+        }
 
-app.post('/events/reject/:id', requirePageAuth, requireAssignedEventApproval, async (req, res) => {
-    const eventId = Number(req.params.id);
-    const reason = String(req.body.rejection_reason || '').trim().slice(0, 500) || 'Без указания причины';
-    try {
-        const connection = await pool.getConnection();
-        let event;
-        let rejectedNow = false;
-        try {
-            await connection.beginTransaction();
-            const [events] = await connection.query('SELECT id, title, created_by, status FROM events WHERE id = ? FOR UPDATE', [eventId]);
-            event = events[0];
-            if (!event) throw new Error('Мероприятие не найдено');
-            if (event.status === 'WAITING_ADMIN') {
-                const [approvals] = await connection.query("SELECT id, status FROM event_approvals WHERE event_id = ? AND user_id = ? AND role_type = 'admin' FOR UPDATE", [eventId, user(req).id]);
-                const approval = approvals[0];
-                if (!approval) {
-                    await connection.query("INSERT INTO event_approvals (event_id, user_id, role_type, status, comment, order_index) VALUES (?, ?, 'admin', 'rejected', ?, 0)", [eventId, user(req).id, reason]);
-                } else {
-                    if (approval.status !== 'pending') throw new Error('У вас нет права отклонить мероприятие');
-                    await connection.query("UPDATE event_approvals SET status = 'rejected', comment = ? WHERE id = ?", [reason, approval.id]);
-                }
-                await connection.query("UPDATE events SET status = 'REJECTED', rejected_by = ?, rejected_at = NOW(), rejection_reason = ? WHERE id = ?", [user(req).id, reason, eventId]);
-                rejectedNow = true;
-            }
-            await connection.commit();
-        } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
-        if (rejectedNow) {
-            await createNotification(event.created_by, eventId, 'rejected', `Мероприятие «${event.title}» отклонено. Причина: ${reason}`);
-            await notifyAdmins(eventId, 'rejected', `Мероприятие «${event.title}» отклонено администратором ${user(req).name}.`, user(req).id);
+        await connection.query('UPDATE event_approvals SET status = ?, comment = ? WHERE id = ?', [decision, approving ? null : reason, assignment.id]);
+        if (approving) {
+            await connection.query("UPDATE events SET status = 'APPROVED', approved_by = ? WHERE id = ?", [actor.id, eventId]);
+        } else {
+            await connection.query("UPDATE events SET status = 'REJECTED', rejected_by = ?, rejected_at = NOW(), rejection_reason = ? WHERE id = ?", [actor.id, reason, eventId]);
         }
-        workspaceRedirect(req, res, { event: eventId, scope: 'archive' });
-    } catch (error) { pageError(res, 400, error.message || 'Ошибка сервера'); }
-});
+        await connection.commit();
+        return { event: { ...event, status: finalStatus }, changed: true };
+    } catch (error) {
+        await connection.rollback();
+        throw error;
+    } finally { connection.release(); }
+}
+
+function moderateEvent(decision) {
+    return async (req, res) => {
+        const actor = user(req);
+        const reason = String(req.body?.rejection_reason || '').trim().slice(0, 500) || 'Без указания причины';
+        try {
+            const { event, changed } = await decideEventModeration(
+                pool, actor, Number(req.params.id), Number(req.body?.approval_id), decision, reason
+            );
+            if (changed) {
+                const approved = decision === 'approved';
+                const message = approved
+                    ? `Мероприятие «${event.title}» утверждено и опубликовано.`
+                    : `Мероприятие «${event.title}» отклонено. Причина: ${reason}`;
+                await createNotification(event.created_by, event.id, decision, message);
+                await notifyAdmins(event.id, decision, approved ? message : `Мероприятие «${event.title}» отклонено администратором ${actor.name}.`, [actor.id, event.created_by]);
+                if (approved) await requestGoogleCalendarSyncForEventChange();
+            }
+            workspaceRedirect(req, res, { event: event.id, status: event.status, scope: decision === 'approved' ? 'all' : 'archive' });
+        } catch (error) {
+            if (!error.status) mlog('[ERROR]', 'Не удалось сохранить решение по мероприятию', error.code || error.name);
+            pageError(res, error.status || 500, error.status ? error.message : 'Не удалось сохранить решение.');
+        }
+    };
+}
+
+app.post('/events/admin-approve/:id', requirePageAuth, moderateEvent('approved'));
+app.post('/events/reject/:id', requirePageAuth, moderateEvent('rejected'));
 
 app.post('/events/resend/:id', requirePageAuth, requirePermission('create_event'), async (req, res) => {
     try {
@@ -2104,7 +2196,11 @@ app.post('/events/resend/:id', requirePageAuth, requirePermission('create_event'
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
-            await connection.query("UPDATE events SET status = 'WAITING_ADMIN', rejected_by = NULL, rejected_at = NULL, rejection_reason = NULL WHERE id = ?", [event.id]);
+            const [update] = await connection.query("UPDATE events SET status = 'WAITING_ADMIN', approved_by = NULL, rejected_by = NULL, rejected_at = NULL, rejection_reason = NULL WHERE id = ? AND created_by = ? AND status = 'REJECTED'", [event.id, user(req).id]);
+            if (update.affectedRows !== 1) {
+                await connection.rollback();
+                return pageError(res, 409, 'Статус мероприятия изменился. Обновите карточку.');
+            }
             await resetApprovals(connection, event.id, admins);
             await connection.commit();
         } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
@@ -2134,7 +2230,8 @@ app.get('/api/workspace/events', requireApiAuth, loadSelectedChild, async (req, 
 app.get('/api/workspace', requireApiAuth, loadSelectedChild, async (req, res) => {
     try {
         const actor = user(req);
-        const [types, allEvents, unreadRows] = await Promise.all([
+        const [assignedCount, types, allEvents, unreadRows] = await Promise.all([
+            req.calendarChild ? 0 : assignedPendingCount(actor),
             pool.query('SELECT id, name FROM event_types ORDER BY name').then(([rows]) => rows),
             req.calendarChild ? selectedChildEvents(req.calendarChild) : visibleEventsFor(actor, { includeArchived: true }),
             pool.query('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND is_read = 0', [actor.id]).then(([rows]) => rows)
@@ -2146,7 +2243,7 @@ app.get('/api/workspace', requireApiAuth, loadSelectedChild, async (req, res) =>
         const counts = {
             all: allEvents.length,
             approved: allEvents.filter((event) => event.status === 'APPROVED').length,
-            pending: allEvents.filter((event) => event.status === 'WAITING_ADMIN').length,
+            pending: actor.type === 5 ? assignedCount : allEvents.filter((event) => event.status === 'WAITING_ADMIN').length,
             archive: allEvents.filter((event) => archivedEventStatuses.has(event.status)).length,
             reviews: allEvents.filter((event) => event.review_text).length
         };
@@ -2185,6 +2282,7 @@ app.patch('/api/integrations/google-calendar/settings', requireApiAuth, requireS
         const actor = user(req);
         const connection = await currentGoogleConnection(actor.id);
         if (!connection || connection.status === 'disconnected') return apiError(res, 404, 'Сначала подключите Google Calendar');
+        if (connection.status === 'reauth_required') return apiError(res, 409, 'Сначала переподключите Google Calendar');
         const interval = Number(req.body?.sync_interval_minutes);
         if (!GOOGLE_SYNC_INTERVALS.includes(interval)) return apiError(res, 400, 'Выберите допустимый интервал синхронизации');
         const dailyTime = interval === 1440 ? String(req.body?.daily_sync_time || '') : null;
@@ -2202,15 +2300,20 @@ app.patch('/api/integrations/google-calendar/settings', requireApiAuth, requireS
         const db = await pool.getConnection();
         try {
             await db.beginTransaction();
-            await db.query(`
+            const [settings] = await db.query(`
                 UPDATE google_calendar_connections
                    SET status = ?, sync_interval_minutes = ?, daily_sync_time = ?, next_sync_at = ?,
-                       sync_requested_at = CASE WHEN ? THEN ? ELSE NULL END, sync_lock_until = NULL,
+                       sync_requested_at = CASE WHEN ? THEN ? ELSE NULL END,
                        last_error_code = CASE WHEN ? THEN NULL ELSE last_error_code END,
                        last_error_message = CASE WHEN ? THEN NULL ELSE last_error_message END
-                 WHERE id = ? AND user_id = ?
+                 WHERE id = ? AND user_id = ? AND status IN ('active', 'paused', 'error')
+                   AND (sync_lock_until IS NULL OR sync_lock_until < ?)
             `, [status, interval, dailyTime, nextSync, enabled ? 1 : 0, enabled ? moscowSqlDateTime() : null,
-                enabled ? 1 : 0, enabled ? 1 : 0, connection.id, actor.id]);
+                enabled ? 1 : 0, enabled ? 1 : 0, connection.id, actor.id, moscowSqlDateTime()]);
+            if (settings.affectedRows !== 1) {
+                await db.rollback();
+                return apiError(res, 409, 'Подключение изменилось или идёт синхронизация. Обновите страницу через минуту.');
+            }
             if (actor.type === 6) {
                 await db.query('DELETE FROM google_calendar_connection_subjects WHERE connection_id = ?', [connection.id]);
                 if (selectedIds.length) await db.query(
@@ -2223,7 +2326,7 @@ app.patch('/api/integrations/google-calendar/settings', requireApiAuth, requireS
             await db.rollback();
             throw error;
         } finally { db.release(); }
-        if (enabled) void syncGoogleCalendarConnection(connection.id, 'event_change');
+        if (enabled) void syncGoogleCalendarConnection(connection.id, 'event_change').catch(error => mlog('[ERROR]', 'Запуск Google Calendar', error.code || error.name));
         res.json({ success: true, ...(await googleConnectionWorkspace(actor)) });
     } catch (error) {
         mlog('[ERROR]', 'Настройки Google Calendar', error.code || error.message);
@@ -2235,9 +2338,13 @@ app.post('/api/integrations/google-calendar/sync', requireApiAuth, requireSameOr
     try {
         if (!googleCalendarConfigured()) return apiError(res, 503, 'Интеграция Google Calendar пока не настроена');
         const connection = await currentGoogleConnection(user(req).id);
-        if (!connection || connection.status !== 'active') return apiError(res, 400, 'Подключение должно быть активно для синхронизации');
-        await pool.query('UPDATE google_calendar_connections SET sync_requested_at = ? WHERE id = ?', [moscowSqlDateTime(), connection.id]);
+        if (!connection || !['active', 'error'].includes(connection.status)) return apiError(res, 400, 'Подключение должно быть активно для синхронизации');
+        const [request] = await pool.query(`UPDATE google_calendar_connections SET sync_requested_at = ?, status = 'active'
+            WHERE id = ? AND user_id = ? AND status IN ('active', 'error') AND refresh_token_ciphertext IS NOT NULL`,
+        [moscowSqlDateTime(), connection.id, user(req).id]);
+        if (request.affectedRows !== 1) return apiError(res, 409, 'Проверьте подключение Google Calendar');
         const summary = await syncGoogleCalendarConnection(connection.id, 'manual');
+        if (summary?.failed) return apiError(res, 502, summary.message);
         res.json({ success: true, started: Boolean(summary), summary: summary || null });
     } catch (error) {
         mlog('[ERROR]', 'Ручная синхронизация Google Calendar', error.code || error.message);
@@ -2296,7 +2403,7 @@ app.get('/api/workspace/settings', requireApiAuth, requirePermission('manage_set
 
 app.get('/api/notifications', requireApiAuth, async (req, res) => {
     try {
-        const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+        const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || 50, 1), 100);
         const [rows] = await pool.query('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [user(req).id, limit]);
         res.json(rows);
     } catch (error) { apiError(res, 500, 'Не удалось загрузить уведомления'); }
@@ -2318,89 +2425,151 @@ app.post('/api/notifications/:id/read', requireApiAuth, async (req, res) => {
 
 app.get('/api/events/:id', requireApiAuth, loadSelectedChild, async (req, res) => {
     try {
-        const event = await getEvent(req.params.id);
+        const actor = user(req);
+        const hasAdminRole = actor.type === 5 || actor.roles?.includes(5);
+        const event = await getEvent(req.params.id, !req.calendarChild && hasAdminRole ? actor.id : null);
+        if (!event) return apiError(res, 404, 'Мероприятие не найдено');
         if (req.calendarChild) {
-            if (!event || event.status !== 'APPROVED' || Number(event.is_admin_event)) return apiError(res, 404, 'Мероприятие не найдено');
-            if (!eventTargetsPeople(event, [req.calendarChild])) {
-                const [rows] = await pool.query('SELECT 1 FROM event_participants WHERE event_id=? AND user_id=?', [event.id, req.calendarChild.id]);
-                if (!rows.length) return apiError(res, 404, 'Мероприятие не найдено');
+            if (!isPublishedSchoolEvent(event) || (!eventTargetsPeople(event, [req.calendarChild])
+                && !(await hasEventRegistration(event.id, req.calendarChild.id)))) {
+                return apiError(res, 404, 'Мероприятие не найдено');
             }
-            return res.json((await enrichEvents([event]))[0]);
+            const [details] = await enrichEvents([event]);
+            return res.json({ ...eventForViewer(details, actor, { child: req.calendarChild }), can_review: false, can_approve_assigned: false });
         }
-        const access=await mainportalEventAccess(pool,ssoPool,Number(user(req).id),event,Number(process.env.SSO_SERVICE_ID));
-        if (!event || !access.read && !(await eventVisibleTo(event, user(req)))) return apiError(res, 404, 'Мероприятие не найдено');
-        res.json({...((await enrichEvents([event]))[0]), can_approve_assigned:access.approve});
+        const visible = await eventVisibleTo(event, actor);
+        const access = !visible || (hasAdminRole && event.assigned_approval_id)
+            ? await mainportalEventAccess(pool, ssoPool, actor.id, event, Number(process.env.SSO_SERVICE_ID), actor.roles ?? [actor.type]) : null;
+        if (!visible && !access?.read) return apiError(res, 404, 'Мероприятие не найдено');
+        const canApprove = Boolean(hasAdminRole && access?.approve && sameUserId(access.approvalId, event.assigned_approval_id));
+        const [details] = await enrichEvents([event]);
+        res.json({
+            ...eventForViewer(details, actor, { canApprove }),
+            can_approve_assigned: canApprove,
+            assigned_approval_id: canApprove ? Number(event.assigned_approval_id) : null,
+            can_review: canReviewEvent(event, actor)
+        });
     } catch (error) { apiError(res, 500, 'Ошибка сервера'); }
 });
 
-app.get('/api/events/:id/approvals', requireApiAuth, async (req, res) => {
+app.get('/api/events/:id/approvals', requireApiAuth, loadSelectedChild, async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
-        const access=await mainportalEventAccess(pool,ssoPool,Number(user(req).id),event,Number(process.env.SSO_SERVICE_ID));
-        if (!event || !access.read && !(await eventVisibleTo(event, user(req)))) return apiError(res, 404, 'Мероприятие не найдено');
+        if (!event || req.calendarChild) return apiError(res, 404, 'Мероприятие не найдено');
+        if (user(req).type !== 5 && !sameUserId(event.created_by, user(req).id)) {
+            const access = await mainportalEventAccess(pool, ssoPool, Number(user(req).id), event, Number(process.env.SSO_SERVICE_ID), user(req).roles ?? [user(req).type]);
+            if (!user(req).roles?.includes(5) || !access.approve) return apiError(res, 404, 'Мероприятие не найдено');
+        }
         res.json((await approvalsForEvents([event.id])).get(event.id) || []);
     } catch (error) { apiError(res, 500, 'Ошибка сервера'); }
 });
 
-async function participantForRequest(req, event) {
-    if (user(req).type !== 6) return user(req).id;
-    const children = await getChildrenForParent(user(req).id);
-    const requested = Number(req.body?.child_id);
-    const requestedChild = children.find((child) => child.id === requested);
-    if (requestedChild && await eventVisibleTo(event, requestedChild)) return requestedChild.id;
-    if (children.length === 1 && await eventVisibleTo(event, children[0])) return children[0].id;
-    throw new Error('Для записи выберите ребёнка, которому доступно мероприятие');
+function isPublishedSchoolEvent(event) {
+    return event?.status === 'APPROVED' && !Number(event.is_admin_event);
+}
+
+async function hasEventRegistration(eventId, participantId) {
+    const [rows] = await pool.query('SELECT id FROM event_participants WHERE event_id = ? AND user_id = ?', [eventId, participantId]);
+    return rows.length > 0;
+}
+
+async function participantForRequest(req) {
+    const actor = user(req);
+    const fromBody = req.body?.child_id;
+    const fromQuery = req.query.child_id;
+    const value = fromBody === undefined ? fromQuery : fromBody;
+    if (value === undefined && actor.type === 1) return { participant: actor };
+
+    const childId = typeof value === 'number' ? String(value) : value;
+    if (value !== undefined && (!validChildQuery(childId)
+        || (fromBody !== undefined && fromQuery !== undefined && fromQuery !== childId))) {
+        return { status: 400, error: 'Некорректный идентификатор ребёнка' };
+    }
+    if (!hasParentRole(actor) || (value === undefined && actor.type !== 6)) {
+        return { status: 403, error: 'Запись недоступна' };
+    }
+    const children = await getChildrenForParent(actor.id);
+    if (value === undefined) {
+        return children.length === 1 ? { participant: children[0] } : { status: 400, error: 'Для записи выберите ребёнка' };
+    }
+    const participant = children.find((child) => sameUserId(child.id, childId));
+    return participant ? { participant } : { status: 403, error: 'Нет доступа к календарю этого ребёнка' };
+}
+
+async function eventRegistrationForRequest(req, event) {
+    if (!isPublishedSchoolEvent(event)) return { status: 404, error: 'Мероприятие не найдено' };
+    const result = await participantForRequest(req);
+    if (!result.participant) return result;
+    const participantId = result.participant.id;
+    const inAudience = eventTargetsPeople(event, [result.participant]);
+    const registered = await hasEventRegistration(event.id, participantId);
+    if (!inAudience && !registered) return { status: 404, error: 'Мероприятие недоступно для участника' };
+    const canRegister = inAudience && Boolean(Number(event.is_registration_enabled)) && eventWallTime(event.end_datetime) > eventWallTime(new Date());
+    return { participantId, registered, can_register: canRegister, can_unregister: registered };
 }
 
 app.post('/api/events/:id/register', requireApiAuth, async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
-        if (!event || !event.is_registration_enabled || !(await eventVisibleTo(event, user(req)))) return apiError(res, 403, 'Запись недоступна');
-        const participantId = await participantForRequest(req, event);
+        const registration = await eventRegistrationForRequest(req, event);
+        if (registration.status && registration.status !== 404) return apiError(res, registration.status, registration.error);
+        if (!registration.can_register) return apiError(res, 403, 'Запись недоступна');
+        const { participantId } = registration;
         await assertActiveUsers([participantId]);
-        await pool.query('INSERT INTO event_participants (event_id, user_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE registered_at = registered_at', [event.id, participantId]);
+        const [result] = await pool.query(`INSERT INTO event_participants (event_id, user_id)
+            SELECT e.id, ? FROM events e WHERE e.id = ? AND e.status = 'APPROVED'
+                AND e.is_admin_event = 0 AND e.is_registration_enabled = 1 AND e.end_datetime > ?
+                AND e.target_audience_type = ? AND (e.target_audience_id <=> ?)
+            ON DUPLICATE KEY UPDATE registered_at = registered_at`,
+        [participantId, event.id, moscowSqlDateTime(), event.target_audience_type, event.target_audience_id ?? null]);
+        if (!result.affectedRows && !(await hasEventRegistration(event.id, participantId))) return apiError(res, 409, 'Условия записи изменились');
         await requestGoogleCalendarSyncForParticipant(participantId);
         res.json({ success: true, participant_id: participantId });
-    } catch (error) { apiError(res, 400, error.message || 'Ошибка записи'); }
+    } catch (error) { apiError(res, 500, 'Ошибка записи'); }
 });
 
 app.get('/api/events/:id/is-registered', requireApiAuth, async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
-        if (!event || !(await eventVisibleTo(event, user(req)))) return apiError(res, 404, 'Мероприятие не найдено');
-        const participantId = user(req).type === 6 ? Number(req.query.child_id) : user(req).id;
-        const [rows] = await pool.query('SELECT id FROM event_participants WHERE event_id = ? AND user_id = ?', [event.id, participantId]);
-        res.json({ registered: Boolean(rows.length) });
+        const { status, error, registered, can_register, can_unregister } = await eventRegistrationForRequest(req, event);
+        if (status) return apiError(res, status, error);
+        res.json({ registered, can_register, can_unregister });
     } catch (error) { apiError(res, 500, 'Ошибка сервера'); }
 });
 
 app.post('/api/events/:id/unregister', requireApiAuth, async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
-        if (!event || !(await eventVisibleTo(event, user(req)))) return apiError(res, 404, 'Мероприятие не найдено');
-        const participantId = await participantForRequest(req, event);
-        await pool.query('DELETE FROM event_participants WHERE event_id = ? AND user_id = ?', [event.id, participantId]);
+        const registration = await eventRegistrationForRequest(req, event);
+        if (registration.status) return apiError(res, registration.status, registration.error);
+        const { participantId } = registration;
+        if (!registration.can_unregister) return res.json({ success: true });
+        const [result] = await pool.query(`DELETE ep FROM event_participants ep JOIN events e ON e.id = ep.event_id
+            WHERE ep.event_id = ? AND ep.user_id = ? AND e.status = 'APPROVED' AND e.is_admin_event = 0`, [event.id, participantId]);
+        if (!result.affectedRows && await hasEventRegistration(event.id, participantId)) return apiError(res, 409, 'Условия записи изменились');
         await requestGoogleCalendarSyncForParticipant(participantId);
         res.json({ success: true });
-    } catch (error) { apiError(res, 400, error.message || 'Ошибка отмены записи'); }
+    } catch (error) { apiError(res, 500, 'Ошибка отмены записи'); }
 });
 
 app.get('/api/events/:id/participants', requireApiAuth, async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
-        if (!event || !(await eventVisibleTo(event, user(req)))) return apiError(res, 404, 'Мероприятие не найдено');
+        const actor = user(req);
+        if (!event || (actor.type !== 5 && !sameUserId(event.created_by, actor.id))) return apiError(res, 404, 'Мероприятие не найдено');
         const [rows] = await pool.query('SELECT user_id, registered_at, attended FROM event_participants WHERE event_id = ? ORDER BY registered_at', [event.id]);
         const people = userNameMap(await getActiveUsersByIds(rows.map((row) => row.user_id)));
         res.json(rows.map((row) => ({ ...row, user_name: people.get(Number(row.user_id))?.name || `Пользователь #${row.user_id}`, class_name: people.get(Number(row.user_id))?.kaf_name || null })));
     } catch (error) { apiError(res, 500, 'Ошибка сервера'); }
 });
 
-app.post('/api/events/:id/complete', requireApiAuth, async (req, res) => {
+app.post('/api/events/:id/complete', requireApiAuth, requirePermission('create_event'), async (req, res) => {
     try {
         const event = await getEvent(req.params.id);
         if (!event || (!sameUserId(event.created_by, user(req).id) && user(req).type !== 5)) return apiError(res, 403, 'Доступ запрещён');
         if (event.status !== 'APPROVED') return apiError(res, 400, 'Можно завершить только утверждённое мероприятие');
-        await pool.query("UPDATE events SET status = 'COMPLETED' WHERE id = ?", [event.id]);
+        const [update] = await pool.query("UPDATE events SET status = 'COMPLETED' WHERE id = ? AND status = 'APPROVED'", [event.id]);
+        if (update.affectedRows !== 1) return apiError(res, 409, 'Статус мероприятия изменился. Обновите карточку.');
         res.json({ success: true });
     } catch (error) { apiError(res, 500, 'Ошибка сервера'); }
 });
@@ -2410,19 +2579,23 @@ app.post('/events/delete/:id', requirePageAuth, requirePermission('create_event'
         const event = await getEvent(req.params.id);
         if (!event || (!sameUserId(event.created_by, user(req).id) && user(req).type !== 5)) return pageError(res, 403, 'Доступ запрещён');
         if (!editableStatuses.has(event.status)) return pageError(res, 400, 'Удалить можно только ожидающее или отклонённое мероприятие');
-        await pool.query('DELETE FROM events WHERE id = ?', [event.id]);
+        const [removed] = await pool.query('DELETE FROM events WHERE id = ? AND status = ? AND created_by = ?', [event.id, event.status, event.created_by]);
+        if (removed.affectedRows !== 1) return pageError(res, 409, 'Статус мероприятия изменился. Обновите карточку.');
         workspaceRedirect(req, res, { scope: 'mine', deleted: event.id });
     } catch (error) { pageError(res, 500, 'Ошибка сервера'); }
 });
 
 app.post('/events/review/:id', requirePageAuth, async (req, res) => {
     try {
+        const actor = user(req);
         const event = await getEvent(req.params.id);
-        if (!event || !(await eventVisibleTo(event, user(req)))) return pageError(res, 404, 'Мероприятие не найдено');
-        if (![event.created_by, ...parseIdList(event.responsible_ids)].some((id) => sameUserId(id, user(req).id)) && user(req).type !== 5) return pageError(res, 403, 'Доступ запрещён');
-        const review = String(req.body.review_text || '').trim();
+        if (!event || !(await eventVisibleTo(event, actor))) return pageError(res, 404, 'Мероприятие не найдено');
+        if (event.status !== 'COMPLETED') return pageError(res, 400, 'Отзыв можно оставить после завершения мероприятия');
+        if (!canReviewEvent(event, actor)) return pageError(res, 403, 'Доступ запрещён');
+        const review = typeof req.body?.review_text === 'string' ? req.body.review_text.trim() : '';
         if (!review || review.length > 5000) return pageError(res, 400, 'Некорректный отзыв');
-        await pool.query('UPDATE events SET review_text = ?, review_author_id = ?, review_created_at = NOW() WHERE id = ?', [review, user(req).id, event.id]);
+        const [result] = await pool.query("UPDATE events SET review_text = ?, review_author_id = ?, review_created_at = NOW() WHERE id = ? AND status = 'COMPLETED'", [review, actor.id, event.id]);
+        if (!result.affectedRows) return pageError(res, 409, 'Статус мероприятия изменился');
         workspaceRedirect(req, res, { event: event.id, scope: 'archive' });
     } catch (error) { pageError(res, 500, 'Ошибка сервера'); }
 });
@@ -2436,11 +2609,12 @@ app.post('/events/cancel/:id', requirePageAuth, requirePermission('cancel_event'
     try {
         const event = await getEvent(req.params.id);
         if (!event || !['APPROVED', 'WAITING_ADMIN'].includes(event.status)) return pageError(res, 400, 'Мероприятие нельзя отменить');
-        await pool.query("UPDATE events SET status = 'CANCELED', cancel_reason = ?, canceled_by = ?, canceled_at = NOW() WHERE id = ?", [reason, user(req).id, event.id]);
+        const [update] = await pool.query("UPDATE events SET status = 'CANCELED', cancel_reason = ?, canceled_by = ?, canceled_at = NOW() WHERE id = ? AND status = ?", [reason, user(req).id, event.id, event.status]);
+        if (update.affectedRows !== 1) return pageError(res, 409, 'Статус мероприятия изменился. Обновите карточку.');
         await createNotification(event.created_by, event.id, 'canceled', `Мероприятие «${event.title}» отменено. Причина: ${reason}`);
         const [participants] = await pool.query('SELECT user_id FROM event_participants WHERE event_id = ?', [event.id]);
         await Promise.all(participants.filter((item) => item.user_id !== event.created_by).map((item) => createNotification(item.user_id, event.id, 'canceled', `Мероприятие «${event.title}» отменено. Причина: ${reason}`)));
-        await notifyAdmins(event.id, 'canceled', `Мероприятие «${event.title}» отменено администратором ${user(req).name}.`, user(req).id);
+        await notifyAdmins(event.id, 'canceled', `Мероприятие «${event.title}» отменено администратором ${user(req).name}.`, [user(req).id, event.created_by, ...participants.map(item => item.user_id)]);
         await requestGoogleCalendarSyncForEventChange();
         workspaceRedirect(req, res, { event: event.id, scope: 'archive' });
     } catch (error) { pageError(res, 500, 'Ошибка сервера'); }
@@ -2460,28 +2634,39 @@ app.post('/notifications/mark-read/:id', requireApiAuth, async (req, res) => {
     res.json({ success: true });
 });
 
+// Rolling periods include the whole current school day, even for viewers abroad.
+export function analyticsPeriod(period, now = new Date()) {
+    const to = moscowSqlDateTime(now).slice(0, 10);
+    const start = new Date(to + 'T00:00:00Z');
+    if (period === 'week') start.setUTCDate(start.getUTCDate() - 6);
+    else if (period !== 'all') {
+        const day = start.getUTCDate();
+        start.setUTCMonth(start.getUTCMonth() - ({ month: 1, quarter: 3, year: 12 })[period], 1);
+        const last = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();
+        start.setUTCDate(Math.min(day, last) + 1);
+    }
+    return { from: start.toISOString().slice(0, 10), to };
+}
+
 app.get('/api/analytics', requireApiAuth, requirePermission('view_analytics'), async (req, res) => {
     try {
         const events = await getEvents();
         const canSeeAll = user(req).type === 5;
         const period = String(req.query.period || 'month');
-        const periodStart = new Date();
-        if (period === 'week') periodStart.setDate(periodStart.getDate() - 7);
-        else if (period === 'month') periodStart.setMonth(periodStart.getMonth() - 1);
-        else if (period === 'quarter') periodStart.setMonth(periodStart.getMonth() - 3);
-        else if (period === 'year') periodStart.setFullYear(periodStart.getFullYear() - 1);
+        if (!['week', 'month', 'quarter', 'year', 'all'].includes(period)) return apiError(res, 400, 'Некорректный период');
+        const { from, to } = analyticsPeriod(period);
         const filtered = events.filter((event) => {
             if (!['APPROVED', 'COMPLETED', 'REJECTED', 'CANCELED'].includes(event.status)) return false;
-            if (period !== 'all' && new Date(event.start_datetime) < periodStart) return false;
+            const date = eventWallTime(event.start_datetime).slice(0, 10);
+            if (period !== 'all' && (date < from || date > to)) return false;
+            if (!canSeeAll && Number(event.is_admin_event) && !sameUserId(event.created_by, user(req).id)) return false;
             if (!canSeeAll && !sameUserId(event.created_by, user(req).id) && !parseIdList(event.responsible_ids).some((id) => sameUserId(id, user(req).id))) return false;
             if (req.query.type && req.query.type !== 'all' && Number(req.query.type) !== Number(event.event_type_id)) return false;
             if (canSeeAll && req.query.teacher && req.query.teacher !== 'all' && Number(req.query.teacher) !== Number(event.created_by)) return false;
             return true;
         });
-        const [participantRows] = await pool.query('SELECT event_id, user_id FROM event_participants');
-        const participantEvents = new Map();
-        for (const row of participantRows) participantEvents.set(Number(row.event_id), [...(participantEvents.get(Number(row.event_id)) || []), Number(row.user_id)]);
-        const people = userNameMap(await getActiveUsersByIds(participantRows.map((row) => row.user_id).concat(filtered.map((event) => event.created_by), filtered.flatMap((event) => parseIdList(event.responsible_ids)))));
+        const participantEvents = await participantsByEvent(filtered.map(event => event.id));
+        const people = userNameMap(await getActiveUsersByIds([...participantEvents.values()].flat().concat(filtered.map((event) => event.created_by), filtered.flatMap((event) => parseIdList(event.responsible_ids)))));
         const totals = {
             total_events: filtered.length,
             approved_count: filtered.filter((event) => event.status === 'APPROVED').length,
@@ -2506,7 +2691,7 @@ app.get('/api/analytics', requireApiAuth, requirePermission('view_analytics'), a
         const responsibleCounts = new Map();
         filtered.forEach((event) => parseIdList(event.responsible_ids).forEach((id) => responsibleCounts.set(id, (responsibleCounts.get(id) || 0) + 1)));
         const typeCounts = new Map(); filtered.forEach((event) => typeCounts.set(event.type_name || 'Без типа', (typeCounts.get(event.type_name || 'Без типа') || 0) + 1));
-        const timelineCounts = new Map(); filtered.forEach((event) => { const date = String(event.start_datetime).slice(0, 10); timelineCounts.set(date, (timelineCounts.get(date) || 0) + 1); });
+        const timelineCounts = new Map(); filtered.forEach((event) => { const date = eventWallTime(event.start_datetime).slice(0, 10); timelineCounts.set(date, (timelineCounts.get(date) || 0) + 1); });
         const classes = [...classStats.values()].map((item) => ({ name: item.name, events_count: item.events.size, participants_count: item.participants.size })).sort((a, b) => b.events_count - a.events_count).slice(0, 10);
         const responsible = countBy(responsibleCounts, 'responsible_count').sort((a, b) => b.responsible_count - a.responsible_count).slice(0, 10);
         res.json({ totals, teachers, classes, event_types: [...typeCounts].map(([type_name, count]) => ({ type_name, count })), timeline: [...timelineCounts].map(([date, count]) => ({ date, count })), students, responsible, organizers: countBy(created, 'created_events').sort((a, b) => b.created_events - a.created_events).slice(0, 10) });

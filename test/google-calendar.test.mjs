@@ -15,7 +15,14 @@ const {
     googleCalendarConfigured,
     googleErrorDetails
 } = await import('../vendor/google-calendar.mjs');
-const { googleSyncEligibility, nextGoogleSyncAt } = await import('../app.js');
+const { googleSyncEligibility, nextGoogleSyncAt, googleEventDateTime } = await import('../app.js');
+
+test('Google payload accepts both mysql2 Date values and SQL local times at Moscow midnight', () => {
+    const expected = '2026-12-28T00:15:00+03:00';
+    assert.equal(googleEventDateTime(new Date('2026-12-27T21:15:00Z')), expected);
+    assert.equal(googleEventDateTime('2026-12-28 00:15:00'), expected);
+    assert.throws(() => googleEventDateTime(new Date(NaN)));
+});
 
 test('Google OAuth URL requests offline access, PKCE and only the managed-calendar scope', () => {
     const url = new URL(authorizationURL({ state: 'state-value', codeVerifier: 'v'.repeat(64) }));

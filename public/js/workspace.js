@@ -3,7 +3,7 @@
         calendar: ['Календарь мероприятий', ''],
         mine: ['Созданные мной', 'Созданные вами события и записи, требующие внимания.'],
         children: ['События детей', 'Расписание, события и записи ваших детей.'],
-        moderation: ['Модерация', 'Заявки ждут решения всех назначенных администраторов.'],
+        moderation: ['Модерация', 'Заявки ждут решения администратора. Первое решение окончательно.'],
         history: ['История мероприятий', 'Завершённые, отменённые и отклонённые события.'],
         reviews: ['Отзывы', 'Итоги завершённых мероприятий от организаторов.'],
         analytics: ['Аналитика', 'Динамика активности и участия в мероприятиях.'],
@@ -97,6 +97,18 @@
             const active = link.dataset.workspaceView === state.view;
             link.classList.toggle('is-active', active);
             if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+            if (!['moderation', 'notifications'].includes(link.dataset.workspaceView) || !link.closest('nav, .app-topbar')) return;
+            const count = Number(link.dataset.workspaceView === 'moderation' ? state.bootstrap?.counts?.pending : state.bootstrap?.unread_count) || 0;
+            const mobile = link.classList.contains('app-mobile-nav-link');
+            const badgeClass = link.classList.contains('app-topbar-notifications') ? 'app-unread' : 'app-nav-count';
+            let badge = link.querySelector(mobile ? 'b' : '.' + badgeClass);
+            if (!count) { badge?.remove(); return; }
+            if (!badge) {
+                badge = document.createElement(mobile ? 'b' : 'span');
+                if (!mobile) badge.className = badgeClass;
+                link.append(badge);
+            }
+            badge.textContent = String(count);
         });
     }
 
@@ -181,14 +193,14 @@
                 <span class="calendar-approval-arrow" aria-hidden="true">›</span>
             </button>
         </article>`).join('');
-        return `<div class="calendar-approval-head"><div><h2>На модерации</h2><p>Публикация после согласования всеми назначенными администраторами.</p></div><span class="app-nav-count">${total}</span></div><div class="calendar-approval-list">${rows}</div><div class="calendar-approval-more"><a class="app-btn app-btn-secondary" href="/?view=moderation" data-workspace-view="moderation">Открыть очередь</a></div>`;
+        return `<div class="calendar-approval-head"><div><h2>На модерации</h2><p>Для публикации достаточно подтверждения одного администратора.</p></div><span class="app-nav-count">${total}</span></div><div class="calendar-approval-list">${rows}</div><div class="calendar-approval-more"><a class="app-btn app-btn-secondary" href="/?view=moderation" data-workspace-view="moderation">Открыть очередь</a></div>`;
     }
 
     async function renderCalendarApprovalQueue() {
         const queue = document.getElementById('calendarApprovalQueue');
         if (!queue || !can('moderate_event') || state.audience === 'mine') return;
         try {
-            const data = await request('/api/workspace/events?view=calendar&status=WAITING_ADMIN&page=1&page_size=6&sort=start_asc');
+            const data = await request('/api/workspace/events?view=moderation&status=WAITING_ADMIN&page=1&page_size=6&sort=start_asc');
             if (!queue.isConnected || state.audience === 'mine') return;
             const markup = calendarApprovalQueueMarkup(data);
             queue.hidden = !markup;
@@ -368,7 +380,7 @@
         try {
             const event = await request(`/api/events/${encodeURIComponent(eventId)}`);
             const actions = event.can_approve_assigned && event.status === 'WAITING_ADMIN'
-                ? `<div class="app-actions-row moderation-actions"><button class="app-btn app-btn-primary" type="button" data-workspace-command="approve" data-event-id="${Number(event.id)}">Подтвердить</button><button class="app-btn app-btn-danger" type="button" data-workspace-command="reject" data-event-id="${Number(event.id)}">Отклонить</button></div>` : '';
+                ? `<div class="app-actions-row moderation-actions"><button class="app-btn app-btn-primary" type="button" data-workspace-command="approve" data-event-id="${Number(event.id)}" data-approval-id="${Number(event.assigned_approval_id)}">Подтвердить</button><button class="app-btn app-btn-danger" type="button" data-workspace-command="reject" data-event-id="${Number(event.id)}" data-approval-id="${Number(event.assigned_approval_id)}">Отклонить</button></div>` : '';
             body.innerHTML = `<div class="moderation-detail-head"><div><span class="app-status app-status-${statusClass(event.status)}">${statusText(event.status)}</span><h2>${escapeHtml(event.title)}</h2></div><button class="app-btn app-btn-secondary" type="button" data-open-event="${Number(event.id)}">Все детали</button></div><dl class="app-detail-list"><div><dt>Когда</dt><dd>${formatDate(event.start_datetime)}</dd></div><div><dt>Организатор</dt><dd>${escapeHtml(event.creator_name || 'Неизвестен')}</dd></div><div><dt>Аудитория</dt><dd>${escapeHtml(event.audience_name || 'Не указана')}</dd></div>${event.description ? `<div><dt>Описание</dt><dd>${escapeHtml(event.description)}</dd></div>` : ''}</dl>${actions}`;
         } catch (error) { body.innerHTML = `<div class="app-alert app-alert-danger" role="alert">${escapeHtml(error.message || 'Не удалось загрузить заявку.')}</div>`; }
     }
@@ -487,12 +499,13 @@
         if (!connection) return `<section class="app-surface app-surface-pad google-calendar-intro"><h2 class="app-section-title">Ваш отдельный школьный календарь</h2><p class="app-page-summary">Calendar создаст отдельный Google-календарь и будет синхронизировать только утверждённые мероприятия, в которых вы или выбранные дети участвуете. Личные события и другие календари не затрагиваются.</p><ul class="app-summary-list"><li>События с самостоятельной записью появляются после регистрации.</li><li>Отменённые события остаются в календаре с заметной отметкой.</li><li>Значения токенов никогда не показываются и не сохраняются в браузере.</li></ul><a class="app-btn app-btn-primary" href="/integrations/google-calendar/connect">Подключить Google Calendar</a></section>`;
         const schedule = connection.schedule || {};
         const isDaily = Number(schedule.interval_minutes) === 1440;
-        const canSync = connection.status === 'active';
-        const reconnect = ['reauth_required', 'error'].includes(connection.status)
+        const canSync = ['active', 'error'].includes(connection.status);
+        const canRetry = ['active', 'error'].includes(connection.status);
+        const reconnect = connection.status === 'reauth_required'
             ? '<a class="app-btn app-btn-primary" href="/integrations/google-calendar/connect">Переподключить Google</a>' : '';
         const childControls = (data.children || []).length ? `<fieldset class="app-form-section"><legend>Дети для синхронизации</legend><p class="app-help">Выберите детей, чьи доступные мероприятия будут добавляться в этот Google-календарь.</p>${data.children.map((child) => `<label class="app-check"><input type="checkbox" name="selected_subject_ids" value="${Number(child.id)}"${(connection.selected_subject_ids || []).includes(Number(child.id)) ? ' checked' : ''}><span>${escapeHtml(child.name)}${child.class_name ? ` · ${escapeHtml(child.class_name)}` : ''}</span></label>`).join('')}</fieldset>` : '';
         const runs = (data.runs || []).length ? `<section class="app-surface app-surface-pad app-section-gap"><h2 class="app-section-title">Последние запуски</h2><div class="app-table-wrap"><table class="app-table"><thead><tr><th>Начало</th><th>Источник</th><th>Статус</th><th>Результат</th></tr></thead><tbody>${data.runs.map((run) => `<tr><td>${escapeHtml(googleDateTime(run.started_at))}</td><td>${escapeHtml(({ manual: 'Вручную', schedule: 'По расписанию', event_change: 'Изменение события', reconnect: 'Подключение' })[run.trigger_type] || run.trigger_type)}</td><td>${escapeHtml(({ success: 'Готово', partial: 'Частично', failed: 'Ошибка', running: 'Выполняется' })[run.status] || run.status)}</td><td>${run.error_message ? escapeHtml(run.error_message) : `+${Number(run.created_count)} · ↻${Number(run.updated_count)} · отменено ${Number(run.canceled_count)}`}</td></tr>`).join('')}</tbody></table></div></section>` : '';
-        return `<section class="app-surface app-surface-pad google-calendar-status"><div class="app-section-head"><div><h2 class="app-section-title">${escapeHtml(connection.calendar_name)}</h2><p class="app-help">${escapeHtml(connection.account_email)} · ${escapeHtml(googleSyncStatusLabel(connection.status))}</p></div><span class="app-type">${connection.token_present ? 'Разрешение активно' : 'Токен отсутствует'}</span></div><dl class="app-detail-list"><div><dt>Последняя успешная синхронизация</dt><dd>${escapeHtml(googleDateTime(connection.last_sync_at))}</dd></div><div><dt>Следующая сверка</dt><dd>${escapeHtml(googleDateTime(connection.next_sync_at))}</dd></div><div><dt>Часовой пояс</dt><dd>${escapeHtml(schedule.time_zone || 'Europe/Moscow')}</dd></div></dl>${connection.last_error ? `<div class="app-alert app-alert-warning">${escapeHtml(connection.last_error)}</div>` : ''}<div class="app-actions-row"><a class="app-btn app-btn-secondary" target="_blank" rel="noopener noreferrer" href="${escapeHtml(connection.calendar_url)}">Открыть календарь</a>${canSync ? '<button class="app-btn app-btn-secondary" type="button" data-google-sync>Синхронизировать сейчас</button>' : ''}${reconnect}<button class="app-btn app-btn-danger" type="button" data-google-disconnect>Отключить</button></div></section><form class="app-surface app-surface-pad app-section-gap" id="googleCalendarSettings"><h2 class="app-section-title">Расписание и участие</h2><label class="app-check"><input type="checkbox" name="sync_enabled"${canSync ? ' checked' : ''}><span>Выполнять синхронизацию</span></label><div class="app-two-col"><label class="app-field"><span class="app-label">Контрольная сверка</span><select class="app-select" name="sync_interval_minutes"><option value="15"${Number(schedule.interval_minutes) === 15 ? ' selected' : ''}>Каждые 15 минут</option><option value="60"${Number(schedule.interval_minutes) === 60 ? ' selected' : ''}>Каждый час</option><option value="180"${Number(schedule.interval_minutes) === 180 ? ' selected' : ''}>Каждые 3 часа</option><option value="480"${Number(schedule.interval_minutes) === 480 ? ' selected' : ''}>Каждые 8 часов</option><option value="1440"${isDaily ? ' selected' : ''}>Раз в день</option></select></label><label class="app-field" data-google-daily${isDaily ? '' : ' hidden'}><span class="app-label">Время ежедневной сверки</span><input class="app-input" type="time" name="daily_sync_time" value="${escapeHtml(schedule.daily_time || '09:00')}"></label></div><p class="app-help">Изменения в Calendar ставятся на синхронизацию сразу; это расписание выполняет контрольную сверку.</p>${childControls}<footer class="app-form-actions"><button class="app-btn app-btn-primary" type="submit">Сохранить настройки</button></footer></form>${runs}`;
+        return `<section class="app-surface app-surface-pad google-calendar-status"><div class="app-section-head"><div><h2 class="app-section-title">${escapeHtml(connection.calendar_name)}</h2><p class="app-help">${escapeHtml(connection.account_email)} · ${escapeHtml(googleSyncStatusLabel(connection.status))}</p></div><span class="app-type">${connection.token_present ? 'Разрешение активно' : 'Токен отсутствует'}</span></div><dl class="app-detail-list"><div><dt>Последняя успешная синхронизация</dt><dd>${escapeHtml(googleDateTime(connection.last_sync_at))}</dd></div><div><dt>Следующая сверка</dt><dd>${escapeHtml(googleDateTime(connection.next_sync_at))}</dd></div><div><dt>Часовой пояс</dt><dd>${escapeHtml(schedule.time_zone || 'Europe/Moscow')}</dd></div></dl>${connection.last_error ? `<div class="app-alert app-alert-warning">${escapeHtml(connection.last_error)}</div>` : ''}<div class="app-actions-row"><a class="app-btn app-btn-secondary" target="_blank" rel="noopener noreferrer" href="${escapeHtml(connection.calendar_url)}">Открыть календарь</a>${canRetry ? '<button class="app-btn app-btn-secondary" type="button" data-google-sync>Синхронизировать сейчас</button>' : ''}${reconnect}<button class="app-btn app-btn-danger" type="button" data-google-disconnect>Отключить</button></div></section><form class="app-surface app-surface-pad app-section-gap" id="googleCalendarSettings"><h2 class="app-section-title">Расписание и участие</h2><label class="app-check"><input type="checkbox" name="sync_enabled"${canSync ? ' checked' : ''}><span>Выполнять синхронизацию</span></label><div class="app-two-col"><label class="app-field"><span class="app-label">Контрольная сверка</span><select class="app-select" name="sync_interval_minutes"><option value="15"${Number(schedule.interval_minutes) === 15 ? ' selected' : ''}>Каждые 15 минут</option><option value="60"${Number(schedule.interval_minutes) === 60 ? ' selected' : ''}>Каждый час</option><option value="180"${Number(schedule.interval_minutes) === 180 ? ' selected' : ''}>Каждые 3 часа</option><option value="480"${Number(schedule.interval_minutes) === 480 ? ' selected' : ''}>Каждые 8 часов</option><option value="1440"${isDaily ? ' selected' : ''}>Раз в день</option></select></label><label class="app-field" data-google-daily${isDaily ? '' : ' hidden'}><span class="app-label">Время ежедневной сверки</span><input class="app-input" type="time" name="daily_sync_time" value="${escapeHtml(schedule.daily_time || '09:00')}"></label></div><p class="app-help">Изменения в Calendar ставятся на синхронизацию сразу; это расписание выполняет контрольную сверку.</p>${childControls}<footer class="app-form-actions"><button class="app-btn app-btn-primary" type="submit">Сохранить настройки</button></footer></form>${runs}`;
     }
 
     async function renderGoogleCalendar() {
@@ -502,6 +515,10 @@
             const data = await request('/api/integrations/google-calendar');
             area.innerHTML = googleCalendarMarkup(data);
             const form = document.getElementById('googleCalendarSettings');
+            if (form && data.connection?.status === 'reauth_required') {
+                form.querySelectorAll('input, select, button').forEach((field) => { field.disabled = true; });
+                form.insertAdjacentHTML('afterbegin', '<p class="app-alert app-alert-warning">Чтобы изменить настройки, сначала переподключите Google.</p>');
+            }
             const interval = form?.querySelector('[name="sync_interval_minutes"]');
             const daily = form?.querySelector('[data-google-daily]');
             interval?.addEventListener('change', () => { if (daily) daily.hidden = Number(interval.value) !== 1440; });
@@ -526,7 +543,7 @@
                 const button = event.currentTarget; button.disabled = true;
                 try {
                     const result = await formRequest('/api/integrations/google-calendar/sync');
-                    notify(result.started ? 'Синхронизация выполнена.' : 'Синхронизация уже выполняется.');
+                    notify(result.started ? 'Синхронизация выполнена.' : 'Синхронизация поставлена в очередь.');
                     await renderGoogleCalendar();
                 } catch (error) { notify(error.message || 'Не удалось синхронизировать.', 'danger'); }
                 finally { button.disabled = false; }
@@ -553,9 +570,7 @@
 
     function localDateTime(value) {
         if (!value) return '';
-        const date = new Date(value);
-        if (Number.isNaN(date.valueOf())) return String(value).replace(' ', 'T').slice(0, 16);
-        return new Date(date.valueOf() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+        return schoolDateTime(value).slice(0, 16);
     }
 
     function readDraft() {
@@ -608,18 +623,22 @@
         const audienceType = event.target_audience_type || options.defaults?.target_audience_type || 'class';
         const audience = String(event.target_audience_ids || event.target_audience_id || '').split(',').filter(Boolean);
         const responsible = String(event.responsible_ids || options.defaults?.responsible_ids?.join(',') || '').split(',').filter(Boolean);
-        const now = new Date(); now.setHours(9, 0, 0, 0);
-        const end = new Date(now.valueOf() + 60 * 60 * 1000);
+        const rewardsEnabled = mode === 'create' ? Boolean(event.enable_rewards) : Boolean(event.reward_type && event.reward_type !== 'none');
+        const now = `${schoolToday()}T09:00`;
+        const end = `${schoolToday()}T10:00`;
         return `<form class="event-form app-composer-form" id="workspaceEventForm" data-mode="${mode}" data-event-id="${Number(event.id || 0)}">
             <section class="app-form-section"><h3>Основное</h3><label class="app-field"><span class="app-label">Название *</span><input class="app-input" name="title" maxlength="100" required value="${escapeHtml(event.title || '')}" placeholder="Например, олимпиада по математике"></label><div class="app-two-col"><label class="app-field"><span class="app-label">Тип *</span><select class="app-select" name="event_type_id" required><option value="">Выберите тип</option>${types.map((type) => `<option value="${Number(type.id)}"${Number(type.id) === Number(event.event_type_id) ? ' selected' : ''}>${escapeHtml(type.name)}</option>`).join('')}</select></label><label class="app-field"><span class="app-label">Уровень</span><select class="app-select" name="level">${[['school', 'Школьный'], ['city', 'Городской'], ['regional', 'Региональный'], ['national', 'Всероссийский'], ['international', 'Международный']].map(([value, label]) => `<option value="${value}"${(event.level || 'school') === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label></div><div class="app-two-col"><label class="app-field"><span class="app-label">Начало *</span><input class="app-input" type="datetime-local" name="start_datetime" required value="${localDateTime(event.start_datetime) || localDateTime(now)}"></label><label class="app-field"><span class="app-label">Окончание *</span><input class="app-input" type="datetime-local" name="end_datetime" required value="${localDateTime(event.end_datetime) || localDateTime(end)}"></label></div></section>
             <section class="app-form-section"><h3>Для кого</h3><label class="app-field"><span class="app-label">Аудитория *</span><select class="app-select" name="target_audience_type" id="audienceType"><option value="class">Конкретный класс</option><option value="multiple_classes">Несколько классов</option><option value="parallel">Целая параллель</option><option value="department">Кафедра</option><option value="specific_users">Конкретные пользователи</option><option value="all">Все пользователи</option></select></label><div id="audienceValue">${audienceOptions(audienceType, audience)}</div></section>
             <section class="app-form-section"><h3>Ответственные *</h3>${entityPicker('responsiblePicker', 'Организаторы', (options.users || []).filter((person) => [2, 3, 4, 5].includes(Number(person.type))), responsible, { subtitle: (person) => person.role_name || 'сотрудник' })}</section>
-            <details class="app-form-advanced"${event.description || event.location || event.is_registration_enabled ? ' open' : ''}><summary>Дополнительные параметры</summary><div class="app-stack app-section-gap"><label class="app-field"><span class="app-label">Описание</span><textarea class="app-textarea" name="description" rows="3" maxlength="500" placeholder="Коротко опишите событие">${escapeHtml(event.description || '')}</textarea></label><label class="app-field"><span class="app-label">Место проведения</span><input class="app-input" name="location" maxlength="255" value="${escapeHtml(event.location || '')}" placeholder="Актовый зал, кабинет 301"></label><div class="app-two-col"><label class="app-field"><span class="app-label">Предмет</span><select class="app-select" name="subject_id"><option value="">Не выбран</option>${(options.subjects || []).map((item) => `<option value="${Number(item.id)}"${Number(item.id) === Number(event.subject_id) ? ' selected' : ''}>${escapeHtml(item.name)}</option>`).join('')}</select></label><label class="app-field"><span class="app-label">Кафедра</span><select class="app-select" name="department_id"><option value="">Не выбрана</option>${(options.departments || []).map((item) => `<option value="${Number(item.id)}"${Number(item.id) === Number(event.department_id) ? ' selected' : ''}>${escapeHtml(item.name)}</option>`).join('')}</select></label></div><label class="app-check"><input type="checkbox" name="is_registration_enabled" value="1"${event.is_registration_enabled ? ' checked' : ''}><span>Открыть самостоятельную запись</span></label><label class="app-check"><input type="checkbox" name="enable_rewards" value="1"${event.reward_type && event.reward_type !== 'none' ? ' checked' : ''}><span>Начислять награды за участие</span></label><div class="app-two-col"><label class="app-field"><span class="app-label">Тип награды</span><select class="app-select" name="reward_type"><option value="educational">Учебная</option><option value="competitive">Соревновательная</option></select></label><label class="app-field"><span class="app-label">Призовых мест</span><input class="app-input" type="number" name="places_count" min="1" max="100" value="${escapeHtml(event.reward_places || 3)}"></label></div>${Number(state.bootstrap?.user?.type) === 5 ? `<label class="app-check"><input type="checkbox" name="is_admin_event" value="1"${event.is_admin_event ? ' checked' : ''}><span>Административное мероприятие</span></label>` : ''}</div></details>
+            <details class="app-form-advanced"${event.description || event.location || event.is_registration_enabled ? ' open' : ''}><summary>Дополнительные параметры</summary><div class="app-stack app-section-gap"><label class="app-field"><span class="app-label">Описание</span><textarea class="app-textarea" name="description" rows="3" maxlength="500" placeholder="Коротко опишите событие">${escapeHtml(event.description || '')}</textarea></label><label class="app-field"><span class="app-label">Место проведения</span><input class="app-input" name="location" maxlength="255" value="${escapeHtml(event.location || '')}" placeholder="Актовый зал, кабинет 301"></label><div class="app-two-col"><label class="app-field"><span class="app-label">Предмет</span><select class="app-select" name="subject_id"><option value="">Не выбран</option>${(options.subjects || []).map((item) => `<option value="${Number(item.id)}"${Number(item.id) === Number(event.subject_id) ? ' selected' : ''}>${escapeHtml(item.name)}</option>`).join('')}</select></label><label class="app-field"><span class="app-label">Кафедра</span><select class="app-select" name="department_id"><option value="">Не выбрана</option>${(options.departments || []).map((item) => `<option value="${Number(item.id)}"${Number(item.id) === Number(event.department_id) ? ' selected' : ''}>${escapeHtml(item.name)}</option>`).join('')}</select></label></div><label class="app-check"><input type="checkbox" name="is_registration_enabled" value="1"${event.is_registration_enabled ? ' checked' : ''}><span>Открыть самостоятельную запись</span></label><label class="app-check"><input type="checkbox" name="enable_rewards" value="1"${rewardsEnabled ? ' checked' : ''}><span>Указать награды за участие</span></label><div class="app-two-col"><label class="app-field"><span class="app-label">Тип награды</span><select class="app-select" name="reward_type"><option value="educational">Учебная</option><option value="competitive">Соревновательная</option></select></label><label class="app-field"><span class="app-label">Призовых мест</span><input class="app-input" type="number" name="places_count" min="1" max="100" value="${escapeHtml(event.reward_places || 3)}"></label></div>${Number(state.bootstrap?.user?.type) === 5 ? `<label class="app-check"><input type="checkbox" name="is_admin_event" value="1"${event.is_admin_event ? ' checked' : ''}><span>Административное мероприятие</span></label>` : ''}</div></details>
             <footer class="app-form-actions"><button class="app-btn app-btn-primary" type="submit">${mode === 'edit' ? 'Сохранить и отправить' : mode === 'copy' ? 'Создать повтор' : 'Создать мероприятие'}</button><button class="app-btn app-btn-secondary" type="button" data-dialog-close>Отмена</button></footer></form>`;
     }
 
     function initializeComposer(event = {}) {
         document.getElementById('audienceType').value = event.target_audience_type || readDraft().target_audience_type || state.formOptions.defaults?.target_audience_type || 'class';
+        const rewardType = document.querySelector('#workspaceEventForm [name="reward_type"]');
+        const selectedReward = event.reward_type || readDraft().reward_type;
+        if (rewardType && ['educational', 'competitive'].includes(selectedReward)) rewardType.value = selectedReward;
         [document.getElementById('responsiblePicker'), document.getElementById('audiencePicker')].forEach(syncPicker);
         document.getElementById('audienceType')?.addEventListener('change', (change) => {
             const selected = [];
@@ -676,15 +695,15 @@
         const eventId = Number(button.dataset.eventId);
         if (!eventId) return;
         if (command === 'edit' || command === 'copy') { closeDialog('eventModal'); return openComposer(command, eventId, button); }
-        if (command === 'reject' || command === 'cancel' || command === 'delete') return window.openReasonModal?.(eventId, command);
+        if (command === 'reject' || command === 'cancel' || command === 'delete') return window.openReasonModal?.(eventId, command, button.dataset.approvalId);
         if (command === 'review') { const event = await request(`/api/events/${eventId}`); return window.openReviewModal?.(eventId, event.review_text || ''); }
         if (command === 'approve') {
             if (button.disabled) return;
             button.disabled = true;
             try {
-                const result = await formRequest(`/events/admin-approve/${eventId}`);
+                await formRequest(`/events/admin-approve/${eventId}`, { approval_id: button.dataset.approvalId });
                 closeDialog('eventModal');
-                notify(result.scope === 'moderation' ? 'Подтверждение сохранено. Ожидаются остальные администраторы.' : 'Мероприятие опубликовано.');
+                notify('Мероприятие опубликовано.');
                 await refreshBootstrap();
                 await renderCurrent();
             } catch (error) { notify(error.message, 'danger'); }
@@ -834,7 +853,19 @@
             }
             if (event.target.closest('[data-mark-notifications]')) { await formRequest('/api/notifications/mark-all-read'); await refreshBootstrap(); await renderCurrent(); return; }
             const notification = event.target.closest('[data-notification-id]');
-            if (notification) { await formRequest(`/api/notifications/${notification.dataset.notificationId}/read`); await refreshBootstrap(); const eventId = Number(notification.dataset.notificationEvent); if (eventId) window.openEventModal?.(eventId, notification); else renderCurrent(); }
+            if (notification) {
+                const eventId = Number(notification.dataset.notificationEvent);
+                try {
+                    await formRequest(`/api/notifications/${notification.dataset.notificationId}/read`);
+                    await refreshBootstrap();
+                    updateNavigation();
+                    renderHeader();
+                    notification.classList.remove('is-unread');
+                    notification.lastElementChild.textContent = 'Прочитано';
+                    if (eventId) window.openEventModal?.(eventId, notification);
+                    else await renderCurrent();
+                } catch (error) { notify(error.message, 'danger'); }
+            }
         });
         document.addEventListener('input', (event) => {
             const field = event.target.closest('[data-filter]');

@@ -114,3 +114,13 @@ test('session authority rejects ungranted claims and falls back only to a grante
     const old={uid:100,role_id:2};
     assert.equal(resolveCalendarSessionActor(old,{id:100,type:2,roles:[6]}),null);
 });
+
+test('a session never inherits primary or secondary directory roles outside its service claims', () => {
+    for (const type of [2, 5, 6]) {
+        const actor = resolveCalendarSessionActor({uid: 90, claimed_roles: [2]}, {id: 90, type, roles: [2, 5, 6]});
+        assert.deepEqual(actor.roles, [2]);
+        assert.equal(actor.type, 2);
+        assert.equal(actor.permissions.moderate_event, false);
+        assert.equal(actor.permissions.view_children, false);
+    }
+});
