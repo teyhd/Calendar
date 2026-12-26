@@ -1,7 +1,7 @@
 (() => {
     const VIEWS = {
         calendar: ['Календарь мероприятий', ''],
-        mine: ['Мои мероприятия', 'Созданные вами события и записи, требующие внимания.'],
+        mine: ['Созданные мной', 'Созданные вами события и записи, требующие внимания.'],
         children: ['События детей', 'Расписание, события и записи ваших детей.'],
         moderation: ['Модерация', 'Заявки ждут решения всех назначенных администраторов.'],
         history: ['История мероприятий', 'Завершённые, отменённые и отклонённые события.'],
@@ -19,6 +19,7 @@
         bootstrap: null,
         formOptions: null,
         view: 'calendar',
+        audience: 'all',
         filters: { ...DEFAULT_FILTERS },
         filtersExpanded: false,
         page: 1,
@@ -65,6 +66,7 @@
         const parsedDate = new Date(`${date}T00:00:00Z`);
         return {
             view: VIEWS[view] ? view : 'calendar',
+            audience: url.searchParams.get('audience') === 'mine' ? 'mine' : 'all',
             date: !Number.isNaN(parsedDate.valueOf()) && parsedDate.toISOString().slice(0, 10) === date ? date : '',
             event: url.searchParams.get('event'),
             compose: url.searchParams.get('compose'),
@@ -119,7 +121,7 @@
         if (!overview || !state.bootstrap) return;
         const counts = state.bootstrap.counts || {};
         const pending = Number(counts.pending || 0);
-        if (['analytics', 'settings', 'import', 'google-calendar', 'notifications'].includes(state.view)) { overview.innerHTML = ''; return; }
+        if (['analytics', 'settings', 'import', 'google-calendar', 'notifications'].includes(state.view) || (state.audience === 'mine' && (state.view === 'calendar' || state.bootstrap?.selected_child))) { overview.innerHTML = ''; return; }
         const cards = state.view === 'moderation'
             ? [['Ожидают решения', pending], ['Опубликовано', counts.approved || 0], ['В истории', counts.archive || 0]]
             : [['Доступно', counts.all || 0], ['Опубликовано', counts.approved || 0], ['На модерации', pending], ['В истории', counts.archive || 0]];
@@ -134,7 +136,12 @@
 
     function filterMarkup() {
         const types = state.bootstrap?.types || [];
-        return `<section class="app-filter-bar app-event-filters" aria-label="Фильтры событий">
+        const quickFilters = state.view === 'calendar' || state.view === 'mine' || state.view === 'children';
+        const selectedAudience = state.view === 'calendar' || state.bootstrap?.selected_child ? state.audience : null;
+        return `${quickFilters ? `<div class="calendar-audience-filter" role="group" aria-label="Мероприятия по участию">
+            <button type="button" data-audience="all" aria-pressed="${selectedAudience === 'all'}">Все мероприятия</button>
+            <button type="button" data-audience="mine" aria-pressed="${selectedAudience === 'mine'}">Мои мероприятия</button>
+        </div>` : ''}<section class="app-filter-bar app-event-filters" aria-label="Фильтры событий">
             <label class="app-field app-event-search"><span class="app-label">Поиск</span><input class="app-input" type="search" data-filter="search" value="${escapeHtml(state.filters.search)}" placeholder="Название или место"></label>
             <button class="app-btn app-btn-secondary app-filter-toggle" type="button" aria-controls="eventFilterOptions" aria-expanded="${state.filtersExpanded}" data-toggle-filters>${filterButtonLabel()}</button>
             <div class="app-filter-options" id="eventFilterOptions">
@@ -179,13 +186,15 @@
 
     async function renderCalendarApprovalQueue() {
         const queue = document.getElementById('calendarApprovalQueue');
-        if (!queue || !can('moderate_event')) return;
+        if (!queue || !can('moderate_event') || state.audience === 'mine') return;
         try {
             const data = await request('/api/workspace/events?view=calendar&status=WAITING_ADMIN&page=1&page_size=6&sort=start_asc');
+            if (!queue.isConnected || state.audience === 'mine') return;
             const markup = calendarApprovalQueueMarkup(data);
             queue.hidden = !markup;
             queue.innerHTML = markup;
         } catch (error) {
+            if (!queue.isConnected || state.audience === 'mine') return;
             queue.hidden = false;
             queue.innerHTML = '<p class="app-help">Не удалось загрузить заявки, ожидающие решения. Обновите страницу или откройте модерацию.</p>';
         }
@@ -198,6 +207,7 @@
     async function fetchEvents({ page = 1, pageSize = 30, view = state.view } = {}) {
         const params = new URLSearchParams({ view, page: String(page), page_size: String(pageSize), ...state.filters });
         if (state.bootstrap?.selected_child) params.set('child_id', state.bootstrap.selected_child.id);
+        if (state.bootstrap?.selected_child && state.audience === 'mine') params.set('audience', 'mine');
         return request(`/api/workspace/events?${params}`);
     }
 
@@ -228,6 +238,7 @@
         const { search, status, type } = state.filters;
         const params = new URLSearchParams({ view: 'calendar', from: schoolToday(), page_size: '5', sort: 'start_asc', search,
             status: status === 'all' ? 'APPROVED' : status, type });
+        if (state.audience === 'mine') params.set('audience', 'mine');
         list.setAttribute('aria-busy', 'true');
         try {
             const data = await request(`/api/workspace/events?${params}`);
@@ -271,7 +282,7 @@
         const errorBanner = document.getElementById('calendarFetchError');
         state.calendar?.destroy();
         state.calendar = window.calendarUI?.mountCalendar(document.getElementById('calendar'), {
-            view: state.view, filters: state.filters, initialDate: state.calendarDate,
+            view: state.view, filters: state.filters, initialDate: state.calendarDate, getAudience: () => state.audience,
             onFetchState: (loaded) => { errorBanner.hidden = loaded; },
             onDateChange: (date) => {
                 state.calendarDate = date;
@@ -731,20 +742,22 @@
             Object.assign(state.filters, DEFAULT_FILTERS);
             state.filtersExpanded = false;
             state.calendarDate = '';
+            state.audience = 'all';
         }
         state.page = 1;
         state.view = destination;
-        setURL({ view: state.view, event: null, compose: null, date: state.calendarDate, ...state.filters }, { replace });
+        setURL({ view: state.view, event: null, compose: null, date: state.calendarDate, audience: state.audience, ...state.filters }, { replace });
         await renderCurrent();
     }
 
     async function routeFromLocation({ replace = true } = {}) {
         const next = urlState();
         state.view = next.view;
+        state.audience = next.view === 'calendar' || state.bootstrap?.selected_child ? next.audience : 'all';
         state.filters = next.filters;
         state.calendarDate = next.date;
         state.page = 1;
-        if (replace) setURL({ view: state.view, ...state.filters }, { replace: true });
+        if (replace) setURL({ view: state.view, audience: state.audience, ...state.filters }, { replace: true });
         await renderCurrent();
         if (next.compose && !state.bootstrap?.selected_child) openComposer(next.compose, next.event || null);
         else if (next.event) window.openEventModal?.(next.event);
@@ -769,6 +782,26 @@
                 return;
             }
             const compose = event.target.closest('[data-compose]'); if (compose) return openComposer(compose.dataset.compose, null, compose);
+            const audienceButton = event.target.closest('[data-audience]');
+            if (audienceButton) {
+                const audience = audienceButton.dataset.audience === 'mine' ? 'mine' : 'all';
+                const switchToCalendar = state.view !== 'calendar' && !state.bootstrap?.selected_child;
+                if (state.audience === audience && !switchToCalendar) return;
+                state.audience = audience;
+                if (switchToCalendar) state.view = 'calendar';
+                setURL({ view: state.view, audience, search: state.filters.search });
+                if (switchToCalendar) {
+                    await renderCurrent();
+                    content().querySelector(`[data-audience="${audience}"]`)?.focus();
+                    return;
+                }
+                content().querySelectorAll('[data-audience]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.audience === audience)));
+                renderOverview();
+                const queue = document.getElementById('calendarApprovalQueue');
+                if (queue) { queue.hidden = true; if (audience === 'all') renderCalendarApprovalQueue(); }
+                await refreshFilteredEvents();
+                return;
+            }
             const calendarDate = event.target.closest('[data-calendar-date]');
             if (calendarDate) {
                 state.calendar?.gotoDate(calendarDate.dataset.calendarDate);

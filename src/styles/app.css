@@ -240,6 +240,9 @@
   .app-workspace-views { display: flex; flex-wrap: wrap; gap: 8px; margin: -10px 0 22px; }
   .app-view-chip { min-height: 34px; padding: 6px 12px; border: 1px solid #c9d4e1; border-radius: 999px; background: #fff; color: #475467; font-size: 13px; font-weight: 700; }
   .app-view-chip:hover, .app-view-chip.is-active { border-color: #155eef; background: #eff4ff; color: #0d51cf; }
+  .calendar-audience-filter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 370px; margin-bottom: 16px; }
+  .calendar-audience-filter button { min-height: 44px; padding: 8px; border: 1px solid #aeb9ca; border-radius: 9px; background: #fff; color: #23334d; font-size: 14px; font-weight: 700; line-height: 1.2; }
+  .calendar-audience-filter button[aria-pressed="true"] { border-color: #244eaa; background: #244eaa; color: #fff; }
   .app-counter { display: inline-grid; min-width: 18px; height: 18px; margin-left: 3px; place-items: center; border-radius: 99px; background: #d92d20; color: #fff; font-size: 11px; }
   .app-dialog-side { width: min(720px, calc(100% - 28px)); max-height: 100%; margin: 0 0 0 auto; }
   .app-dialog-side .app-dialog-panel { min-height: 100dvh; border-radius: 0; }

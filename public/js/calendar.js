@@ -225,6 +225,7 @@
                     range: 'overlap',
                     page_size: '100'
                 });
+                if (options.getAudience?.() === 'mine') params.set('audience', 'mine');
                 const first = await fetchJSON(`/api/workspace/events?${params}`);
                 const items = first.items || first;
                 const pages = Math.ceil(first.total / first.page_size);

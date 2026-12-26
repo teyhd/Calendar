@@ -251,7 +251,7 @@ export function workspaceNavigation(actor, { pendingCount = 0, unreadCount = 0 }
     });
     const navigation = [item('calendar', 'Календарь', 'calendar')];
     if (actor?.permissions?.view_children) navigation.push(item('children', 'Дети', 'users'));
-    else if (actor?.permissions?.create_event) navigation.push(item('mine', 'Мои события', 'bookmark'));
+    else if (actor?.permissions?.create_event) navigation.push(item('mine', 'Созданные мной', 'bookmark'));
     if (actor?.permissions?.moderate_event) navigation.push(item('moderation', 'Модерация', 'shield', pendingCount));
     navigation.push(item('history', 'История', 'archive'));
     navigation.push(item('reviews', 'Отзывы', 'star'));
@@ -604,22 +604,35 @@ async function loadSelectedChild(req, res, next) {
     return next();
 }
 
-async function selectedChildEvents(child) {
-    const [events, [registrations]] = await Promise.all([
-        getEvents("WHERE e.status = 'APPROVED' AND COALESCE(e.is_admin_event, 0) = 0"),
-        pool.query('SELECT event_id FROM event_participants WHERE user_id = ?', [child.id])
-    ]);
-    const registered = new Set(registrations.map(row => Number(row.event_id)));
-    return events.filter(event => eventTargetsPeople(event, [child]) || registered.has(Number(event.id)));
+async function registeredEventIds(people) {
+    const userIds = people.map((person) => Number(person.id));
+    if (!userIds.length) return new Set();
+    const [rows] = await pool.query(`SELECT DISTINCT event_id FROM event_participants
+        WHERE user_id IN (${userIds.map(() => '?').join(',')})`, userIds);
+    return new Set(rows.map((row) => Number(row.event_id)));
 }
 
-async function visibleEventsFor(actor, { includeArchived = false } = {}) {
+function isPersonalEvent(event, people, registered) {
+    return registered.has(Number(event.id)) || (event.target_audience_type !== 'all' && eventTargetsPeople(event, people));
+}
+
+async function selectedChildEvents(child, { personalOnly = false } = {}) {
+    const people = [child];
+    const [events, registered] = await Promise.all([
+        getEvents("WHERE e.status = 'APPROVED' AND COALESCE(e.is_admin_event, 0) = 0"),
+        registeredEventIds(people)
+    ]);
+    return events.filter((event) => personalOnly ? isPersonalEvent(event, people, registered)
+        : eventTargetsPeople(event, people) || registered.has(Number(event.id)));
+}
+
+async function visibleEventsFor(actor, { includeArchived = false, children = null } = {}) {
     const events = await getEvents();
-    const children = actor.type === 6 ? await getChildrenForParent(actor.id) : null;
+    const family = children ?? (actor.type === 6 ? await getChildrenForParent(actor.id) : null);
     const filtered = [];
     for (const event of events) {
         if (!includeArchived && ['REJECTED', 'CANCELED', 'COMPLETED'].includes(event.status) && actor.type !== 5 && !sameUserId(event.created_by, actor.id)) continue;
-        if (await eventVisibleTo(event, actor, children)) filtered.push(event);
+        if (await eventVisibleTo(event, actor, family)) filtered.push(event);
     }
     return filtered;
 }
@@ -651,7 +664,16 @@ export async function workspaceEventsFor(actor, query = {}, child = null) {
     const view = normalizeWorkspaceView(query.view || query.scope || 'calendar', actor);
     const scope = child ? 'selected-child' : workspaceScopeForView(view);
     const needsArchive = ['archive', 'reviews'].includes(scope) || ['REJECTED', 'CANCELED', 'COMPLETED'].includes(normalizedEventStatus(query.status));
-    let events = child ? await selectedChildEvents(child) : await visibleEventsFor(actor, { includeArchived: needsArchive });
+    const personalOnly = query.audience === 'mine' && (scope === 'all' || scope === 'selected-child');
+    const children = !child && personalOnly && (actor.type === 6 || actor.roles?.includes(6))
+        ? await getChildrenForParent(actor.id) : null;
+    let events = child ? await selectedChildEvents(child, { personalOnly }) : await visibleEventsFor(actor, { includeArchived: needsArchive, children });
+
+    if (!child && personalOnly && events.length) {
+        const people = [actor, ...(children || [])];
+        const registered = await registeredEventIds(people);
+        events = events.filter((event) => isPersonalEvent(event, people, registered));
+    }
 
     if (scope === 'moderation') {
         events = actor.type === 5 ? (await getEvents("WHERE e.status = 'WAITING_ADMIN'")) : [];

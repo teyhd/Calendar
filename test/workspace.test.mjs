@@ -100,6 +100,54 @@ test('calendar periods use Moscow dates and include events already under way', a
     assert.deepEqual((await workspaceEventsFor(admin, { ...period, sort: 'start_desc' })).map((event) => event.id), [3, 2]);
 });
 
+test('my calendar matches personal audiences and registrations inside existing calendar access', async (t) => {
+    const previousService = process.env.SSO_SERVICE_ID;
+    process.env.SSO_SERVICE_ID = '15';
+    t.after(() => {
+        if (previousService === undefined) delete process.env.SSO_SERVICE_ID;
+        else process.env.SSO_SERVICE_ID = previousService;
+    });
+    const child = { id: 80, type: 1, kaf: 42, kaf_name: '5А' };
+    const otherChild = { id: 81, type: 1, kaf: 73, kaf_name: '8А' };
+    const events = [
+        [1, 'class', '42'],
+        [2, 'department', '65'],
+        [3, 'multiple_classes', '41,42'],
+        [4, 'parallel', '5'],
+        [5, 'specific_users', '21,22,23,24,25,80'],
+        [6, 'all', null],
+        [7, 'all', null],
+        [8, 'class', '73'],
+        [9, 'all', null],
+        [10, 'department', '65']
+    ].map(([id, target_audience_type, target_audience_id]) => ({
+        id, target_audience_type, target_audience_id, status: 'APPROVED',
+        created_by: id === 9 ? 21 : 100, is_admin_event: id === 10 ? 1 : 0,
+        start_datetime: '2026-12-28 09:00:00'
+    }));
+    const registrations = [21, 22, 23, 24, 25, 80].map((user_id) => ({ event_id: 7, user_id }));
+    registrations.push({ event_id: 8, user_id: 21 });
+    t.mock.method(ssoPool, 'query', async (sql) => sql.includes('FROM parents_kids') ? [[child, otherChild]] : [[]]);
+    t.mock.method(calendarPool, 'query', async (sql, params) => {
+        if (sql.includes('FROM events e')) return [sql.includes('COALESCE(e.is_admin_event') ? events.filter((event) => !event.is_admin_event) : events];
+        if (sql.includes('FROM event_participants')) return [registrations.filter((row) => params.includes(row.user_id))];
+        return [[]];
+    });
+    const mine = { view: 'calendar', audience: 'mine' };
+    const student = { id: 21, type: 1, kaf: 42, kaf_name: '5А' };
+    const parent = { id: 26, type: 6 };
+    const ids = (items) => items.map((event) => event.id);
+    assert.deepEqual(ids(await workspaceEventsFor(student, mine)), [1, 3, 4, 5, 7]);
+    assert.deepEqual(ids(await workspaceEventsFor(student, { view: 'calendar' })), [1, 3, 4, 5, 6, 7, 9]);
+    for (const role of [2, 3, 4, 5]) {
+        const staff = { id: 20 + role, type: role, kaf: 65, kaf_name: 'Математика' };
+        assert.deepEqual(ids(await workspaceEventsFor(staff, mine)), role === 5 ? [2, 5, 7, 10] : [2, 5, 7]);
+    }
+    assert.deepEqual(ids(await workspaceEventsFor(parent, mine)), [1, 3, 4, 5, 7, 8]);
+    assert.deepEqual(ids(await workspaceEventsFor(parent, mine, child)), [1, 3, 4, 5, 7]);
+    assert.deepEqual(ids(await workspaceEventsFor(parent, mine, otherChild)), [8]);
+});
+
 test('an event is published only when no assigned administrator is still pending', () => {
     assert.equal(shouldPublishAfterApproval(2), false);
     assert.equal(shouldPublishAfterApproval(1), false);
