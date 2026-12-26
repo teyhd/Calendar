@@ -10,10 +10,12 @@ const {
     workspaceDefaultView,
     workspaceNavigation,
     workspaceScopeForView,
+    workspaceEventsFor,
     normalizeWorkspaceView,
     eventVisibleTo,
     app
 } = await import('../app.js');
+const { calendarPool, ssoPool } = await import('../vendor/db.mjs');
 
 test('privacy policy is available without an SSO session', async (t) => {
     const server = http.createServer(app);
@@ -44,7 +46,8 @@ test('workspace status filter uses the database WAITING_ADMIN value and accepts 
 });
 
 test('workspace links normalize legacy scopes into canonical views', () => {
-    assert.equal(workspaceURL({ scope: 'all' }), '/');
+    assert.equal(workspaceURL({ scope: 'all' }), '/?view=calendar');
+    assert.equal(workspaceURL({ view: 'calendar' }), '/?view=calendar');
     assert.equal(workspaceURL({ scope: 'moderation', event: 42 }), '/?event=42&view=moderation');
     assert.equal(workspaceURL({ panel: 'analytics' }), '/?view=analytics');
     assert.equal(workspaceScopeForView('history'), 'archive');
@@ -58,6 +61,7 @@ test('workspace default and visible navigation are role-adaptive', () => {
     assert.equal(workspaceDefaultView(student), 'calendar');
     assert.equal(workspaceDefaultView(teacher), 'mine');
     assert.equal(workspaceDefaultView(parent), 'children');
+    assert.equal(workspaceDefaultView(admin), 'calendar');
     assert.equal(workspaceDefaultView(admin, 2), 'moderation');
     assert.equal(normalizeWorkspaceView('moderation', teacher), 'calendar');
     assert.ok(workspaceNavigation(parent).some((item) => item.view === 'children'));
@@ -71,6 +75,29 @@ test('administrator calendar visibility includes every event status', async () =
     for (const status of ['DRAFT', 'WAITING_ADMIN', 'APPROVED', 'REJECTED', 'CANCELED', 'COMPLETED']) {
         assert.equal(await eventVisibleTo({ created_by: 99, status, is_admin_event: 0 }, admin), true, status);
     }
+});
+
+test('calendar periods use Moscow dates and include events already under way', async (t) => {
+    const previousService = process.env.SSO_SERVICE_ID;
+    process.env.SSO_SERVICE_ID = '15';
+    t.after(() => {
+        if (previousService === undefined) delete process.env.SSO_SERVICE_ID;
+        else process.env.SSO_SERVICE_ID = previousService;
+    });
+    const planned = [
+        [1, new Date('2026-12-27T23:00:00+03:00'), new Date('2026-12-28T01:00:00+03:00')],
+        [2, new Date('2026-12-28T00:15:00+03:00'), new Date('2026-12-28T00:45:00+03:00')],
+        [3, '2026-12-28 18:00:00', '2026-12-28 20:00:00'],
+        [4, new Date('2026-12-29T00:00:00+03:00'), new Date('2026-12-29T01:00:00+03:00')],
+        [5, new Date('2026-12-27T22:00:00+03:00'), new Date('2026-12-28T00:00:00+03:00')]
+    ].map(([id, start_datetime, end_datetime]) => ({ id, start_datetime, end_datetime, created_by: 99, status: 'APPROVED' }));
+    t.mock.method(calendarPool, 'query', async () => [planned]);
+    t.mock.method(ssoPool, 'query', async () => [[]]);
+    const admin = { id: 5, type: 5, permissions: { moderate_event: true } };
+    const period = { from: '2026-12-28', to: '2026-12-28' };
+    assert.deepEqual((await workspaceEventsFor(admin, period)).map((event) => event.id), [2, 3]);
+    assert.deepEqual((await workspaceEventsFor(admin, { ...period, range: 'overlap' })).map((event) => event.id), [1, 2, 3]);
+    assert.deepEqual((await workspaceEventsFor(admin, { ...period, sort: 'start_desc' })).map((event) => event.id), [3, 2]);
 });
 
 test('an event is published only when no assigned administrator is still pending', () => {

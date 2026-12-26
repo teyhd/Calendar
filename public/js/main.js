@@ -34,11 +34,26 @@
     window.appUI = { openDialog, closeDialog, request, notify };
 
     document.addEventListener('DOMContentLoaded', () => {
+        const drawer = document.getElementById('sidebar');
+        const moreButton = document.querySelector('.app-mobile-nav [data-drawer-open="sidebar"]');
+        const mobileViews = new Set(Array.from(document.querySelectorAll('.app-mobile-nav [data-workspace-view]'), (link) => link.dataset.workspaceView));
+        drawer?.querySelectorAll('[data-workspace-view]').forEach((link) => {
+            link.classList.toggle('app-drawer-primary-link', mobileViews.has(link.dataset.workspaceView));
+        });
+        const updateMoreState = () => {
+            const active = drawer?.querySelector('[data-workspace-view][aria-current="page"]');
+            moreButton?.classList.toggle('is-active', Boolean(active && !mobileViews.has(active.dataset.workspaceView)));
+        };
+        if (drawer) {
+            new MutationObserver(updateMoreState).observe(drawer, { subtree: true, attributes: true, attributeFilter: ['aria-current'] });
+            drawer.addEventListener('close', () => document.querySelectorAll('[data-drawer-open="sidebar"]').forEach((button) => button.setAttribute('aria-expanded', 'false')));
+        }
+        updateMoreState();
         document.addEventListener('click', (event) => {
             const closeButton = event.target.closest('[data-dialog-close]');
             if (closeButton) { closeButton.closest('dialog')?.close(); return; }
             const drawerButton = event.target.closest('[data-drawer-open]');
-            if (drawerButton) { openDialog(drawerButton.dataset.drawerOpen, drawerButton); return; }
+            if (drawerButton) { openDialog(drawerButton.dataset.drawerOpen, drawerButton); if (dialogById(drawerButton.dataset.drawerOpen)?.open) drawerButton.setAttribute('aria-expanded', 'true'); return; }
             if (event.target.closest('[data-drawer-close]')) { event.target.closest('dialog')?.close(); return; }
             const popoverButton = event.target.closest('[data-popover-trigger]');
             if (popoverButton) {

@@ -11,6 +11,11 @@
     const levelLabels = { school: 'Школьный', city: 'Городской', regional: 'Региональный', national: 'Всероссийский', international: 'Международный' };
     const workspaceUserId = () => Number(window.workspaceBootstrap?.user?.id ?? document.querySelector('meta[name="user-id"]')?.content);
     const workspaceRole = () => Number(window.workspaceBootstrap?.user?.type ?? document.querySelector('meta[name="user-role"]')?.content);
+    const schoolTimeZone = 'Europe/Moscow';
+    const schoolDateFormatter = new Intl.DateTimeFormat('sv-SE', {
+        timeZone: schoolTimeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
 
     function escapeHtml(value) {
         return String(value ?? '').replace(/[&<>'"]/g, (symbol) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[symbol]));
@@ -18,8 +23,20 @@
 
     function formatDate(value) {
         if (!value) return 'Не указано';
+        const wallTime = schoolDateTime(value);
+        if (!wallTime) return 'Не указано';
+        const date = new Date(`${wallTime}+03:00`);
+        return Number.isNaN(date.valueOf()) ? 'Не указано' : date.toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: schoolTimeZone });
+    }
+
+    function schoolDateTime(value) {
+        const wallTime = typeof value === 'string' ? value.replace(' ', 'T') : '';
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(wallTime)) return wallTime;
+        if (!value) return '';
         const date = new Date(value);
-        return Number.isNaN(date.valueOf()) ? 'Не указано' : date.toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' });
+        if (Number.isNaN(date.valueOf())) return '';
+        const parts = Object.fromEntries(schoolDateFormatter.formatToParts(date).map(({ type, value }) => [type, value]));
+        return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;
     }
 
     function commandButton(command, eventId, label, className = 'app-btn app-btn-secondary', extra = '') {
@@ -131,6 +148,7 @@
         status: STATUS,
         escapeHtml,
         formatDate,
+        schoolDateTime,
         renderEvent(event) {
             const body = document.getElementById('eventModalBody');
             const footer = document.getElementById('eventModalFooter');
@@ -185,6 +203,10 @@
         let isCompact = compactCalendar.matches;
         const calendar = new FullCalendar.Calendar(calendarElement, {
             initialView: isCompact ? 'listWeek' : 'dayGridMonth',
+            initialDate: options.initialDate || schoolDateTime(new Date()).slice(0, 10),
+            // FullCalendar's UTC view keeps the school's wall time stable across device time zones.
+            timeZone: 'UTC',
+            now: () => schoolDateTime(new Date()),
             locale: { code: 'ru', week: { dow: 1, doy: 4 }, allDayText: 'Весь день', moreLinkText: 'ещё', noEventsText: 'На эти даты нет мероприятий' },
             height: 'auto',
             headerToolbar: isCompact ? compactToolbar : wideToolbar,
@@ -192,13 +214,15 @@
             buttonText: { prev: 'Назад', next: 'Вперёд', today: 'Сегодня', month: 'Месяц', week: 'Неделя', list: 'Список' },
             eventTimeFormat: { hour: '2-digit', minute: '2-digit', hour12: false },
             async events(fetchInfo) {
+                const inclusiveEnd = new Date(fetchInfo.end.getTime() - 1).toISOString().slice(0, 10);
                 const params = new URLSearchParams({
                     view: options.view || 'calendar',
                     search: options.filters?.search || '',
                     status: options.filters?.status || 'all',
                     type: options.filters?.type || 'all',
                     from: fetchInfo.startStr.slice(0, 10),
-                    to: fetchInfo.endStr.slice(0, 10),
+                    to: inclusiveEnd,
+                    range: 'overlap',
                     page_size: '100'
                 });
                 const first = await fetchJSON(`/api/workspace/events?${params}`);
@@ -209,15 +233,17 @@
                     const next = await fetchJSON(`/api/workspace/events?${params}`);
                     items.push(...next.items);
                 }
-                if (calendarElement.isConnected) options.onEvents?.(items);
                 return items.map((item) => ({
                     id: item.id,
                     title: options.view === 'children' && item.child_name ? `${item.title} · ${item.child_name}` : item.title,
-                    start: item.start_datetime,
-                    end: item.end_datetime,
+                    start: schoolDateTime(item.start_datetime),
+                    end: schoolDateTime(item.end_datetime),
                     extendedProps: { status: item.status }
                 }));
             },
+            datesSet() { options.onDateChange?.(calendar.getDate().toISOString().slice(0, 10)); },
+            eventSourceSuccess(items) { options.onFetchState?.(true); return items; },
+            eventSourceFailure() { options.onFetchState?.(false); },
             eventClick(info) {
                 info.jsEvent.preventDefault();
                 window.openEventModal(info.event.id, info.jsEvent.target.closest('a') || info.el);

@@ -235,7 +235,7 @@ export function normalizeWorkspaceView(value, actor = null) {
 }
 
 export function workspaceDefaultView(actor, pendingCount = 0) {
-    if (actor?.permissions?.moderate_event && Number(pendingCount) > 0) return 'moderation';
+    if (actor?.permissions?.moderate_event) return Number(pendingCount) > 0 ? 'moderation' : 'calendar';
     if (actor?.permissions?.view_children) return 'children';
     if (actor?.permissions?.create_event) return 'mine';
     return 'calendar';
@@ -276,7 +276,6 @@ export function workspaceURL(params = {}) {
         delete canonical.scope;
         delete canonical.panel;
     }
-    if (canonical.view === 'calendar') delete canonical.view;
     const search = new URLSearchParams();
     for (const [key, value] of Object.entries(canonical)) {
         if (value != null && value !== '' && value !== 'all') search.set(key, String(value));
@@ -687,11 +686,13 @@ export async function workspaceEventsFor(actor, query = {}, child = null) {
     const search = String(query.search || '').trim().toLocaleLowerCase('ru-RU');
     const from = /^\d{4}-\d{2}-\d{2}$/.test(String(query.from || '')) ? `${query.from}T00:00:00` : null;
     const to = /^\d{4}-\d{2}-\d{2}$/.test(String(query.to || '')) ? `${query.to}T23:59:59` : null;
+    const includeOverlaps = query.range === 'overlap';
     const filtered = events.filter((event) => {
         if (status !== 'all' && event.status !== status) return false;
         if (Number.isSafeInteger(typeId) && typeId > 0 && Number(event.event_type_id) !== typeId) return false;
-        const start = String(event.start_datetime || '').replace(' ', 'T');
-        if (from && start < from) return false;
+        const start = eventWallTime(event.start_datetime);
+        const end = includeOverlaps ? eventWallTime(event.end_datetime) || start : start;
+        if (from && (includeOverlaps ? end <= from && start < from : start < from)) return false;
         if (to && start > to) return false;
         if (search) return [event.title, event.description, event.location, event.type_name, event.creator_name, event.audience_name]
             .some((value) => String(value || '').toLocaleLowerCase('ru-RU').includes(search));
@@ -699,9 +700,9 @@ export async function workspaceEventsFor(actor, query = {}, child = null) {
     });
     const sort = String(query.sort || 'start_asc');
     return filtered.sort((left, right) => {
-        if (sort === 'start_desc') return String(right.start_datetime).localeCompare(String(left.start_datetime));
         if (sort === 'title') return String(left.title).localeCompare(String(right.title), 'ru');
-        return String(left.start_datetime).localeCompare(String(right.start_datetime));
+        const comparison = eventWallTime(left.start_datetime).localeCompare(eventWallTime(right.start_datetime));
+        return sort === 'start_desc' ? -comparison : comparison;
     });
 }
 
@@ -731,17 +732,24 @@ function safeEqualText(left, right) {
     return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
 }
 
+const moscowDateTimeFormatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+});
+
 function moscowDateParts(date = new Date()) {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-    }).formatToParts(date);
+    const parts = moscowDateTimeFormatter.formatToParts(date);
     return Object.fromEntries(parts.filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
 }
 
 function moscowSqlDateTime(date = new Date()) {
     const part = moscowDateParts(date);
     return `${part.year}-${part.month}-${part.day} ${part.hour}:${part.minute}:${part.second}`;
+}
+
+function eventWallTime(value) {
+    if (value instanceof Date) return Number.isNaN(value.valueOf()) ? '' : moscowSqlDateTime(value).replace(' ', 'T');
+    return String(value || '').replace(' ', 'T');
 }
 
 export function nextGoogleSyncAt(intervalMinutes, dailyTime = null, now = new Date()) {

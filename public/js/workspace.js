@@ -1,6 +1,6 @@
 (() => {
     const VIEWS = {
-        calendar: ['Календарь мероприятий', 'Расписание школьных событий.'],
+        calendar: ['Календарь мероприятий', ''],
         mine: ['Мои мероприятия', 'Созданные вами события и записи, требующие внимания.'],
         children: ['События детей', 'Расписание, события и записи ваших детей.'],
         moderation: ['Модерация', 'Заявки ждут решения всех назначенных администраторов.'],
@@ -24,11 +24,15 @@
         page: 1,
         charts: {},
         calendar: null,
+        calendarDate: '',
         selectedModerationEvent: null
     };
 
     const escapeHtml = (value) => window.calendarUI?.escapeHtml?.(value) || String(value ?? '');
     const formatDate = (value) => window.calendarUI?.formatDate?.(value) || String(value || '');
+    const schoolDateTime = (value) => window.calendarUI.schoolDateTime(value);
+    const schoolToday = () => schoolDateTime(new Date()).slice(0, 10);
+    const shortMonths = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
     const request = (url, options = {}) => window.appUI?.request(url, options);
     const formRequest = (url, payload = {}) => request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const jsonRequest = (url, method, payload = {}) => request(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -57,8 +61,11 @@
         const rawView = child ? 'children' : url.searchParams.get('view') || LEGACY_VIEWS[legacy] || legacy || state.bootstrap?.default_view || 'calendar';
         const allowed = Boolean(child) || rawView === 'calendar' || state.bootstrap?.navigation?.some((item) => item.view === rawView);
         const view = allowed && VIEWS[rawView] ? rawView : 'calendar';
+        const date = url.searchParams.get('date') || '';
+        const parsedDate = new Date(`${date}T00:00:00Z`);
         return {
             view: VIEWS[view] ? view : 'calendar',
+            date: !Number.isNaN(parsedDate.valueOf()) && parsedDate.toISOString().slice(0, 10) === date ? date : '',
             event: url.searchParams.get('event'),
             compose: url.searchParams.get('compose'),
             filters: {
@@ -75,7 +82,7 @@
     function setURL(next = {}, { replace = false } = {}) {
         const url = new URL(window.location.href);
         Object.entries(next).forEach(([key, value]) => {
-            if (value == null || value === '' || value === 'all' || (key === 'view' && value === 'calendar')) url.searchParams.delete(key);
+            if (value == null || value === '' || value === 'all') url.searchParams.delete(key);
             else url.searchParams.set(key, String(value));
         });
         url.searchParams.delete('scope');
@@ -204,20 +211,75 @@
         </nav>`;
     }
 
+    function upcomingRow(event) {
+        const dateTime = schoolDateTime(event.start_datetime);
+        const month = shortMonths[Number(dateTime.slice(5, 7)) - 1];
+        return `<button type="button" class="calendar-upcoming-row" data-open-event="${Number(event.id)}">
+            <time class="calendar-upcoming-date" datetime="${dateTime}" aria-label="${escapeHtml(formatDate(event.start_datetime))}"><strong>${Number(dateTime.slice(8, 10))}</strong><span>${month}</span></time>
+            <span class="calendar-upcoming-copy"><strong>${escapeHtml(event.title)}</strong><small>${dateTime.slice(11, 16)}${event.location ? ` · ${escapeHtml(event.location)}` : ''}</small></span>
+        </button>`;
+    }
+
+    let upcomingRevision = 0;
+    async function renderUpcomingEvents() {
+        const list = document.getElementById('calendarUpcoming');
+        if (!list) return;
+        const revision = ++upcomingRevision;
+        const { search, status, type } = state.filters;
+        const params = new URLSearchParams({ view: 'calendar', from: schoolToday(), page_size: '5', sort: 'start_asc', search,
+            status: status === 'all' ? 'APPROVED' : status, type });
+        list.setAttribute('aria-busy', 'true');
+        try {
+            const data = await request(`/api/workspace/events?${params}`);
+            if (!list.isConnected || revision !== upcomingRevision) return;
+            const items = data.items.filter((event) => schoolDateTime(event.start_datetime));
+            if (!items.length) {
+                list.innerHTML = '<p class="app-help calendar-upcoming-empty">Ближайших мероприятий по этим фильтрам нет.</p>';
+                return;
+            }
+            const date = schoolDateTime(items[0].start_datetime).slice(0, 10);
+            list.innerHTML = `<div class="calendar-upcoming-list">${items.map(upcomingRow).join('')}</div>
+                <button type="button" class="app-btn app-btn-secondary calendar-upcoming-jump" data-calendar-date="${date}">К ближайшей дате <span aria-hidden="true">›</span></button>`;
+        } catch {
+            if (list.isConnected && revision === upcomingRevision) {
+                list.innerHTML = '<p class="app-help calendar-upcoming-empty">Не удалось загрузить ближайшие мероприятия.</p><button class="app-btn app-btn-secondary" type="button" data-calendar-retry>Повторить</button>';
+            }
+        } finally {
+            if (revision === upcomingRevision) list.removeAttribute('aria-busy');
+        }
+    }
+
     async function renderCalendar() {
         const area = content();
-        area.innerHTML = `${filterMarkup()}<div class="calendar-stack"><section class="calendar-approval-queue app-surface" id="calendarApprovalQueue" aria-live="polite" hidden></section><section class="calendar-workspace" aria-label="Расписание"><div class="calendar-workspace-grid"><div class="app-surface app-surface-pad app-calendar-panel"><div id="calendar"></div></div><aside class="app-surface app-agenda" aria-label="Ближайшие события"><div class="app-section-head"><h2>Ближайшее</h2><span id="agendaCount" class="app-help"></span></div><div id="agendaList" class="app-event-list"><div class="app-modal-loading"><span class="app-spinner" aria-hidden="true"></span><div>Загрузка…</div></div></div></aside></div></section></div>`;
+        area.innerHTML = `${filterMarkup()}<div class="calendar-stack">
+            <section class="calendar-approval-queue app-surface" id="calendarApprovalQueue" aria-live="polite" hidden></section>
+            <section class="calendar-workspace" aria-label="Расписание"><div class="calendar-workspace-grid">
+                <aside class="app-surface app-agenda" aria-labelledby="calendarUpcomingTitle">
+                    <h2 id="calendarUpcomingTitle">Ближайшие мероприятия</h2>
+                    <div id="calendarUpcoming"><p class="app-help calendar-upcoming-empty">Загрузка…</p></div>
+                </aside>
+                <div class="app-surface app-surface-pad app-calendar-panel" tabindex="-1" aria-label="Календарь по датам">
+                    <div class="app-alert app-alert-danger calendar-fetch-error" id="calendarFetchError" role="alert" hidden>
+                        <span>Не удалось загрузить мероприятия за этот период.</span>
+                        <button class="app-btn app-btn-secondary" type="button" data-calendar-retry>Повторить</button>
+                    </div>
+                    <div id="calendar"></div>
+                </div>
+            </div></section>
+        </div>`;
         selectFilters(area);
-        const onEvents = (items) => {
-            const agenda = document.getElementById('agendaList');
-            const count = document.getElementById('agendaCount');
-            if (count) count.textContent = items.length ? `${items.length} в периоде` : '';
-            if (agenda) agenda.innerHTML = items.length ? items.slice(0, 8).map((event) => eventRow(event)).join('') : emptyMarkup('Событий пока нет');
-        };
+        const errorBanner = document.getElementById('calendarFetchError');
         state.calendar?.destroy();
-        state.calendar = window.calendarUI?.mountCalendar(document.getElementById('calendar'), { view: state.view, filters: state.filters, onEvents }) || null;
+        state.calendar = window.calendarUI?.mountCalendar(document.getElementById('calendar'), {
+            view: state.view, filters: state.filters, initialDate: state.calendarDate,
+            onFetchState: (loaded) => { errorBanner.hidden = loaded; },
+            onDateChange: (date) => {
+                state.calendarDate = date;
+                setURL({ date: date === schoolToday() ? '' : date }, { replace: true });
+            }
+        }) || null;
         window.calendar = state.calendar;
-        await renderCalendarApprovalQueue();
+        await Promise.all([renderUpcomingEvents(), renderCalendarApprovalQueue()]);
     }
 
     async function renderList() {
@@ -663,9 +725,16 @@
             return;
         }
         const allowed = state.bootstrap?.navigation?.some((item) => item.view === view) || view === 'calendar';
+        const destination = allowed && VIEWS[view] ? view : 'calendar';
+        if (state.view !== destination) {
+            clearTimeout(state.searchTimer);
+            Object.assign(state.filters, DEFAULT_FILTERS);
+            state.filtersExpanded = false;
+            state.calendarDate = '';
+        }
         state.page = 1;
-        state.view = allowed && VIEWS[view] ? view : 'calendar';
-        setURL({ view: state.view, event: null, compose: null }, { replace });
+        state.view = destination;
+        setURL({ view: state.view, event: null, compose: null, date: state.calendarDate, ...state.filters }, { replace });
         await renderCurrent();
     }
 
@@ -673,6 +742,7 @@
         const next = urlState();
         state.view = next.view;
         state.filters = next.filters;
+        state.calendarDate = next.date;
         state.page = 1;
         if (replace) setURL({ view: state.view, ...state.filters }, { replace: true });
         await renderCurrent();
@@ -682,7 +752,10 @@
 
     function refreshFilteredEvents() {
         state.page = 1;
-        if (state.calendar) return state.calendar.refetchEvents();
+        if (state.calendar) {
+            state.calendar.refetchEvents();
+            return renderUpcomingEvents();
+        }
         return renderEventResults();
     }
 
@@ -696,6 +769,13 @@
                 return;
             }
             const compose = event.target.closest('[data-compose]'); if (compose) return openComposer(compose.dataset.compose, null, compose);
+            const calendarDate = event.target.closest('[data-calendar-date]');
+            if (calendarDate) {
+                state.calendar?.gotoDate(calendarDate.dataset.calendarDate);
+                document.querySelector('.app-calendar-panel')?.focus();
+                return;
+            }
+            if (event.target.closest('[data-calendar-retry]')) return refreshFilteredEvents();
             const open = event.target.closest('[data-open-event]');
             if (open) { const eventId = Number(open.dataset.openEvent); if (state.view === 'moderation' && open.closest('#moderationQueue')) selectModeration(eventId, open); else window.openEventModal?.(eventId, open); return; }
             const command = event.target.closest('[data-workspace-command]'); if (command) { event.preventDefault(); runCommand(command); return; }
